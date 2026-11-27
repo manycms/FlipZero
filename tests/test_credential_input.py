@@ -1,5 +1,6 @@
 import tkinter as tk
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 
 from cleaner.credential_input import paste_text, sanitize_credential
@@ -71,10 +72,28 @@ class CredentialWidgetTests(unittest.TestCase):
         self.assertTrue(self.entry.cget('show'))
 
     def test_empty_clipboard_does_not_crash(self):
-        self.root.clipboard_clear()
-        self.root.update()
-        self.ui._paste_to_entry(self.entry)
-        self.assertIn('Буфер обмена', self.ui.status_var.get())
+        # Tk's clipboard_clear does not guarantee an empty system clipboard on
+        # Windows (other applications and clipboard managers can own it).
+        # Simulate the read boundary; the nonempty paste tests above still use
+        # the real clipboard and the actual widget handlers.
+        self.value.set('old')
+        for error in (tk.TclError('no text'), RuntimeError('busy'), ValueError('no text')):
+            with self.subTest(error=type(error).__name__):
+                self.ui.status_var.set('')
+                with patch('cleaner.ui.read_clipboard_text', side_effect=error):
+                    self.row.winfo_children()[1].invoke()
+                self.assertIn('Буфер обмена', self.ui.status_var.get())
+                self.assertEqual(self.value.get(), 'old')
+
+    def test_blank_clipboard_preserves_existing_credentials(self):
+        self.value.set('old')
+        for raw in ('', ' \r\n\t', '\u200b\ufeff', None):
+            with self.subTest(raw=raw):
+                self.ui.status_var.set('')
+                with patch('cleaner.ui.read_clipboard_text', return_value=raw):
+                    self.row.winfo_children()[1].invoke()
+                self.assertIn('Буфер обмена', self.ui.status_var.get())
+                self.assertEqual(self.value.get(), 'old')
 
 
 if __name__ == '__main__':

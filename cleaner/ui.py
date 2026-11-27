@@ -270,12 +270,13 @@ class CleanerUI:
                                     "The clipboard is empty or has no text."))
             entry.focus_set()
             return
-        if not isinstance(content, str) or not content:
+        content = sanitize_credential(content) if isinstance(content, str) else ""
+        if not content:
             self._set_status(self.t("Буфер обмена пуст или не содержит текст.",
                                     "The clipboard is empty or has no text."))
             entry.focus_set()
             return
-        paste_text(entry, sanitize_credential(content), replace_all=replace_all)
+        paste_text(entry, content, replace_all=replace_all)
         entry.focus_set()
 
     def _credential_field(self, parent, variable: tk.StringVar, *, secret=False):
