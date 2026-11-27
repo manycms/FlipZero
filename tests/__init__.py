@@ -1,0 +1,1 @@
+"""FlipZero application regression tests."""

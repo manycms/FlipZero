@@ -1,0 +1,891 @@
+"""Telethon lives exclusively in a dedicated asyncio thread, never in Tk's thread."""
+from __future__ import annotations
+
+import asyncio
+from concurrent.futures import CancelledError as FutureCancelledError
+import queue
+import re
+import threading
+import time
+from pathlib import Path
+from .config import data_dir, atomic_write
+
+from .security import SecretStore
+from .dialog_filter import split_active_dialogs
+from .forum_topics import is_forum, topic_summary, page_offset, overview
+
+
+class TelegramCooldownError(RuntimeError):
+    def __init__(self, seconds: int):
+        self.seconds = int(seconds)
+        super().__init__(f"Telegram API cooldown: {seconds} seconds")
+
+
+class TelegramWorker:
+    def __init__(self, events: queue.Queue, secrets: SecretStore):
+        self.events = events
+        self.secrets = secrets
+        self.loop = asyncio.new_event_loop()
+        self.ready = threading.Event()
+        self.thread = threading.Thread(target=self._run, name="TelegramWorker", daemon=True)
+        self.client = None
+        self.dialogs = {}
+        self.excluded_reasons = {}
+        self.phone = ""
+        self.phone_code_hash = ""
+        self.qr_task = None
+        self._avatar_account_id = None
+        self._cooldown_until = 0.0  # Shared minimum pause after Telegram FloodWait
+        self.thread.start()
+        if not self.ready.wait(timeout=5):
+            raise RuntimeError("Не удалось запустить сетевой поток")
+
+    def _cooldown_remaining(self) -> int:
+        return max(0, int(getattr(self, "_cooldown_until", 0.0) - time.monotonic() + 0.999))
+
+    def _register_flood(self, seconds: int) -> int:
+        """Observe a global Telegram cooldown; never repeatedly probe while limited."""
+        pause = max(900, max(1, int(seconds)) + 60)
+        self._cooldown_until = max(getattr(self, "_cooldown_until", 0.0), time.monotonic() + pause)
+        return self._cooldown_remaining()
+
+    def _assert_not_cooled_down(self) -> None:
+        remaining = self._cooldown_remaining()
+        if remaining:
+            raise TelegramCooldownError(remaining)
+
+    def _run(self) -> None:
+        asyncio.set_event_loop(self.loop)
+        self.ready.set()
+        self.loop.run_forever()
+        try:
+            pending = asyncio.all_tasks(self.loop)
+            for task in pending:
+                task.cancel()
+            if pending:
+                self.loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        finally:
+            self.loop.close()
+
+    def submit(self, operation: str, *args) -> None:
+        fut = asyncio.run_coroutine_threadsafe(self._dispatch(operation, *args), self.loop)
+        if operation == "qr_login":
+            self.qr_task = fut
+        def on_done(future):
+            try:
+                result = future.result()
+                self.events.put({"kind": "done", "operation": operation, "result": result})
+            except (asyncio.CancelledError, FutureCancelledError):
+                self.events.put({"kind": "done", "operation": operation, "result": {"cancelled": True}})
+            except Exception as exc:
+                if type(exc).__name__ == "FloodWaitError" and hasattr(exc, "seconds"):
+                    self._register_flood(exc.seconds)
+                # Never log login codes, API hashes, or session strings.
+                self.events.put({"kind": "error", "operation": operation,
+                                 "error": safe_error(exc)})
+        fut.add_done_callback(on_done)
+
+    async def _dispatch(self, operation: str, *args):
+        fn = getattr(self, f"_op_{operation}")
+        return await fn(*args)
+
+    async def _op_connect(self, api_id: int, api_hash: str):
+        from telethon import TelegramClient
+        from telethon.sessions import StringSession
+        if self.client is not None:
+            await self.client.disconnect()
+        self.dialogs = {}
+        self.excluded_reasons = {}
+        self._avatar_account_id = None
+        saved = self.secrets.load()
+        session = saved.get("session", "")
+        self.client = TelegramClient(StringSession(session), api_id, api_hash,
+                                     receive_updates=True, request_retries=3,
+                                     connection_retries=3, retry_delay=2,
+                                     flood_sleep_threshold=0)
+        await self.client.connect()
+        if await self.client.is_user_authorized():
+            me = await self.client.get_me()
+            return {"authorized": True, "name": display_name(me)}
+        return {"authorized": False}
+
+    def cancel_qr(self) -> None:
+        """Stop QR confirmation without disconnecting the Telegram session."""
+        if self.qr_task and not self.qr_task.done():
+            self.qr_task.cancel()
+
+    async def _op_qr_login(self):
+        from telethon.errors import SessionPasswordNeededError
+        if not self.client:
+            raise RuntimeError("Сначала подключитесь к Telegram API")
+        qr = await self.client.qr_login()
+        # Temporary login token: never print, save in logs or send to external servers.
+        self.events.put({"kind": "qr_ready", "url": qr.url})
+        try:
+            user = await qr.wait(timeout=60)
+        except SessionPasswordNeededError:
+            return {"need_password": True}
+        except asyncio.TimeoutError:
+            return {"expired": True}
+        self._persist_session()
+        return {"authorized": True, "name": display_name(user)}
+
+    async def _op_request_code(self, phone: str):
+        phone = re.sub(r"[\s()\-]", "", phone)
+        if not re.fullmatch(r"\+[1-9]\d{6,14}", phone):
+            raise ValueError("Телефон укажите в формате +79991234567")
+        if not self.client:
+            raise RuntimeError("Сначала подключитесь к Telegram API")
+        code = await asyncio.wait_for(self.client.send_code_request(phone), timeout=45)
+        if not getattr(code, "phone_code_hash", None):
+            if await self.client.is_user_authorized():
+                me = await self.client.get_me()
+                self._persist_session()
+                return {"authorized": True, "name": display_name(me)}
+            raise RuntimeError("Telegram не вернул данные для кода. Попробуйте вход по QR")
+        self.phone, self.phone_code_hash = phone, code.phone_code_hash
+        return {"sent": True, **code_delivery_info(code)}
+
+    async def _op_sign_in_code(self, code: str):
+        from telethon.errors import SessionPasswordNeededError
+        if not self.phone or not self.phone_code_hash:
+            raise RuntimeError("Сначала запросите код Telegram")
+        if not re.fullmatch(r"\d{4,8}", code.strip()):
+            raise ValueError("Код должен состоять из цифр")
+        try:
+            me = await self.client.sign_in(phone=self.phone, code=code.strip(),
+                                           phone_code_hash=self.phone_code_hash)
+        except SessionPasswordNeededError:
+            return {"need_password": True}
+        self._persist_session()
+        return {"authorized": True, "name": display_name(me)}
+
+    async def _op_sign_in_password(self, password: str):
+        if not password:
+            raise ValueError("Введите пароль двухэтапной аутентификации")
+        me = await self.client.sign_in(password=password)
+        self._persist_session()
+        return {"authorized": True, "name": display_name(me)}
+
+    def _persist_session(self) -> None:
+        self.secrets.save_session(self.client.session.save())
+
+    async def _op_list_dialogs(self):
+        if not self.client or not await self.client.is_user_authorized():
+            raise RuntimeError("Необходима авторизация Telegram")
+        self._assert_not_cooled_down()
+        try:
+            raw = await self.client.get_dialogs(limit=None)
+        except Exception as exc:
+            if type(exc).__name__ == "FloodWaitError" and hasattr(exc, "seconds"):
+                raise TelegramCooldownError(self._register_flood(exc.seconds)) from None
+            raise
+        active, reasons, self.excluded_reasons = split_active_dialogs(raw)
+        self.dialogs = {str(dialog.id): dialog for dialog in active}
+        return {"dialogs": [dialog_info(dialog) for dialog in active], "excluded": reasons}
+
+    async def _op_leave_dialog(self, ident: str) -> dict:
+        """Leave group/channel; block + remove bot; delete private history only for self.
+
+        The UI must first confirm and disallow protected dialogs. This worker
+        uses a cached entity, never resolves arbitrary user-supplied strings.
+        """
+        from telethon import functions
+        if not self.client or not await self.client.is_user_authorized():
+            raise RuntimeError("Необходима авторизация Telegram")
+        self._assert_not_cooled_down()
+        ident = str(ident)
+        dialog = self.dialogs.get(ident)
+        if dialog is None:
+            raise ValueError("Диалог не найден. Обновите список каналов и чатов.")
+        info = dialog_info(dialog)
+        kind = info["kind"]
+        if kind not in ("channel", "group", "bot", "private"):
+            raise ValueError("Неподдерживаемый тип диалога")
+        if getattr(getattr(dialog, "entity", None), "is_self", False) or getattr(getattr(dialog, "entity", None), "self", False):
+            raise ValueError("Нельзя удалить «Избранное» через FlipZero")
+        if kind == "bot":
+            # Telegram bots are users; there is no channel-style "leave" action.
+            # Block first to stop future messages; revoke=False never clears the other side.
+            await self.client(functions.contacts.BlockRequest(id=dialog.input_entity))
+            try:
+                await self.client.delete_dialog(dialog.entity, revoke=False)
+            except Exception as exc:
+                return {"id": ident, "name": info["name"], "kind": kind,
+                        "removed": False, "blocked": True, "error": safe_error(exc)}
+        else:
+            await self.client.delete_dialog(dialog.entity, revoke=False)
+        self.dialogs.pop(ident, None)
+        self.excluded_reasons.pop(ident, None)
+        return {"id": ident, "name": info["name"], "kind": kind,
+                "removed": True, "blocked": kind == "bot"}
+
+    def request_unread_counts(self, ids: list[str], generation: int) -> None:
+        """Fetch fresh read state for selected/visible peers without touching read markers."""
+        if not self.loop.is_running():
+            self.events.put({"kind": "unread_counts_error", "generation": generation,
+                             "error": "Нет соединения с Telegram"})
+            return
+        future = asyncio.run_coroutine_threadsafe(self._op_refresh_unread_counts(ids), self.loop)
+
+        def completed(fut):
+            try:
+                counts = fut.result()
+            except Exception as exc:
+                if type(exc).__name__ == "FloodWaitError" and hasattr(exc, "seconds"):
+                    raise_seconds = self._register_flood(exc.seconds)
+                    error = f"Ограничение Telegram, запросы остановлены на {raise_seconds} сек."
+                else:
+                    error = safe_error(exc)
+                self.events.put({"kind": "unread_counts_error", "generation": generation,
+                                 "error": error})
+            else:
+                self.events.put({"kind": "unread_counts", "generation": generation,
+                                 "counts": counts})
+        future.add_done_callback(completed)
+
+    async def _op_refresh_unread_counts(self, ids: list[str]) -> dict[str, dict]:
+        """Read-only messages.getPeerDialogs, batched to avoid full-history polling."""
+        if not self.client or not await self.client.is_user_authorized():
+            raise RuntimeError("Необходима авторизация Telegram")
+        self._assert_not_cooled_down()
+        from telethon import functions, types, utils
+        known = []
+        for ident in dict.fromkeys(str(value) for value in ids):
+            dialog = self.dialogs.get(ident)
+            if dialog is not None:
+                known.append(types.InputDialogPeer(peer=dialog.input_entity))
+        counts: dict[str, dict] = {}
+        for start in range(0, len(known), 90):
+            response = await self.client(functions.messages.GetPeerDialogsRequest(peers=known[start:start + 90]))
+            for raw in response.dialogs:
+                peer = getattr(raw, "peer", None)
+                if peer is None or not hasattr(raw, "unread_count"):
+                    continue
+                ident = str(utils.get_peer_id(peer))
+                if ident not in self.dialogs:
+                    continue
+                counts[ident] = {
+                    "unread": max(0, int(raw.unread_count or 0)),
+                    "unread_mark": bool(getattr(raw, "unread_mark", False)),
+                }
+        return counts
+
+    async def _get_forum_topics(self, dialog, *, max_pages: int = 12) -> list[dict]:
+        """Read only topic counters, paginating all topics up to safety limit.
+
+        The Telegram server may return fewer than the requested page size. If the
+        safety limit is reached, fail closed instead of declaring unread=0.
+        """
+        from telethon import functions
+        if not is_forum(dialog):
+            return []
+        seen = set()
+        results = []
+        offset_date = offset_id = offset_topic = 0
+        for page in range(max_pages):
+            self._assert_not_cooled_down()
+            response = await self.client(functions.messages.GetForumTopicsRequest(
+                peer=dialog.input_entity, offset_date=offset_date,
+                offset_id=offset_id, offset_topic=offset_topic, limit=100))
+            fetched = list(getattr(response, 'topics', ()) or ())
+            unique = []
+            for topic in fetched:
+                if not hasattr(topic, 'unread_count'):
+                    continue
+                ident = int(topic.id)
+                if ident not in seen:
+                    seen.add(ident)
+                    unique.append(topic)
+                    results.append(topic_summary(topic))
+            total = int(getattr(response, 'count', len(results)) or 0)
+            if len(results) >= total or not fetched:
+                return results
+            if not unique:
+                raise RuntimeError('Telegram повторил страницу тем; сверка неполная')
+            last = unique[-1]
+            offset_date, offset_id, offset_topic = page_offset(
+                last, getattr(response, 'messages', ()) or ())
+            await asyncio.sleep(0.1)
+        raise RuntimeError('В группе слишком много тем для одной проверки; результат не подтверждён')
+
+    async def _read_unread_forum_topics(self, dialog, topics: list[dict], *, max_reads: int = 50) -> dict:
+        """Mark only unread topics, respecting backoff and topic count limits."""
+        from telethon import functions
+        candidates = [item for item in topics if item['unread'] > 0]
+        written = []
+        issues = []
+        for topic in candidates[:max_reads]:
+            self._assert_not_cooled_down()
+            if topic['top_message'] <= 0:
+                issues.append(f'{topic["name"]}: Telegram не предоставил ID последнего сообщения')
+                continue
+            try:
+                ok = await self.client(functions.messages.ReadDiscussionRequest(
+                    peer=dialog.input_entity, msg_id=topic['id'],
+                    read_max_id=topic['top_message']))
+                if ok is False:
+                    issues.append(f'{topic["name"]}: Telegram не подтвердил тему')
+                else:
+                    written.append(topic['id'])
+            except Exception as exc:
+                if type(exc).__name__ == 'FloodWaitError':
+                    self._register_flood(getattr(exc, 'seconds', 60))
+                    raise
+                issues.append(f'{topic["name"]}: {safe_error(exc)}')
+            await asyncio.sleep(0.2)
+        if len(candidates) > max_reads:
+            issues.append('Остальные непрочитанные темы будут обработаны в следующем проходе')
+        return {'attempted': len(written), 'issues': issues}
+
+    async def _op_inspect_dialog(self, ident: str):
+        """Compare the current list snapshot with Telegram's read-only peer dialog state.
+
+        Do not fetch messages or alter any read markers. The report intentionally
+        excludes message text, session keys and authentication credentials.
+        """
+        from telethon import functions, types
+        ident = str(ident)
+        if not self.client or not await self.client.is_user_authorized():
+            raise RuntimeError("Необходима авторизация Telegram")
+        self._assert_not_cooled_down()
+        d = self.dialogs.get(ident)
+        if d is None:
+            raise ValueError("Чат отсутствует в текущем списке. Обновите список.")
+        response = await self.client(functions.messages.GetPeerDialogsRequest(
+            peers=[types.InputDialogPeer(peer=d.input_entity)]))
+        if not response.dialogs:
+            raise ValueError("Telegram не вернул сведения о выбранном чате")
+        remote = response.dialogs[0]
+        # Help compare the session to the account opened in Telegram Web.
+        account_id, username = None, None
+        if callable(getattr(self.client, "get_me", None)):
+            try:
+                me = await self.client.get_me()
+                account_id = getattr(me, "id", None)
+                username = getattr(me, "username", None)
+            except Exception:
+                pass  # Diagnostics should remain useful without profile lookup.
+        local_raw = getattr(d, "dialog", None)
+        def integer(obj, key):
+            val = getattr(obj, key, None)
+            return int(val) if isinstance(val, int) and not isinstance(val, bool) else None
+        topic_details = []
+        topic_error = None
+        if is_forum(d):
+            try:
+                topic_details = await self._get_forum_topics(d)
+            except Exception as exc:
+                topic_error = safe_error(exc)
+        return {
+            "id": ident,
+            "name": str(getattr(d, "name", ident))[:100],
+            "account_id": str(account_id) if account_id is not None else None,
+            "account_username": str(username) if username else None,
+            "snapshot_unread": int(d.unread_count or 0),
+            "snapshot_unread_mark": bool(getattr(local_raw, "unread_mark", False)),
+            "server_unread": integer(remote, "unread_count"),
+            "server_unread_mark": bool(getattr(remote, "unread_mark", False)),
+            "top_message_id": integer(remote, "top_message"),
+            "read_inbox_max_id": integer(remote, "read_inbox_max_id"),
+            "unread_mentions": integer(remote, "unread_mentions_count"),
+            "unread_reactions": integer(remote, "unread_reactions_count"),
+            "is_forum": bool(getattr(getattr(d, "entity", None), "forum", False)),
+            "topic_overview": overview(topic_details) if topic_error is None and is_forum(d) else None,
+            "topic_details": topic_details if topic_error is None and is_forum(d) else [],
+            "topic_error": topic_error,
+        }
+
+    async def _op_force_mark_one(self, ident: str):
+        """Explicitly mark one chosen dialog read even when cached unread_count is zero."""
+        ident = str(ident)
+        if not self.client or not await self.client.is_user_authorized():
+            raise RuntimeError("Необходима авторизация Telegram")
+        self._assert_not_cooled_down()
+        d = self.dialogs.get(ident)
+        if d is None:
+            raise ValueError("Чат не найден. Обновите список.")
+        acknowledged = await self.client.send_read_acknowledge(d.entity, max_id=0)
+        if acknowledged is False:
+            raise RuntimeError("Telegram не подтвердил отметку прочитанным")
+        await asyncio.sleep(0.4)
+        try:
+            counts = await self._op_refresh_unread_counts([ident])
+        except Exception as exc:
+            return {"id": ident, "name": str(d.name)[:100], "verified": False,
+                    "unread": None, "unread_mark": None, "reason": safe_error(exc)}
+        info = counts.get(ident)
+        if info is None:
+            return {"id": ident, "name": str(d.name)[:100], "verified": False,
+                    "unread": None, "unread_mark": None, "reason": "Нет ответа Telegram о счётчике"}
+        remaining = int(info.get("unread", 0))
+        marker = bool(info.get("unread_mark", False))
+        return {"id": ident, "name": str(d.name)[:100],
+                "verified": remaining == 0 and not marker,
+                "unread": remaining, "unread_mark": marker, "reason": None}
+
+    def request_avatars(self, ids: list[str]):
+        """Low-priority operation with separate events (never changes GUI's busy state)."""
+        ids = [str(i) for i in ids[:8] if str(i).lstrip("-").isdigit()]
+        if not ids or not self.loop.is_running():
+            self.events.put({"kind": "avatar_batch_done"})
+            return
+        future = asyncio.run_coroutine_threadsafe(self._op_fetch_avatars(ids), self.loop)
+        def complete(fut):
+            # Avatar failure must never block the main chat actions.
+            try:
+                fut.result()
+            except Exception:
+                pass
+            self.events.put({"kind": "avatar_batch_done"})
+        future.add_done_callback(complete)
+
+    async def _op_fetch_avatars(self, ids: list[str]):
+        """Download only visible Telegram dialog photos to local per-account cache."""
+        if self.client is None or not self.dialogs or self._cooldown_remaining():
+            return
+        if self._avatar_account_id is None:
+            me = await self.client.get_me()
+            if me is None or not getattr(me, "id", None):
+                return
+            self._avatar_account_id = str(me.id)
+        folder = data_dir() / "avatars" / self._avatar_account_id
+        folder.mkdir(parents=True, exist_ok=True)
+        for ident in ids:
+            dialog = self.dialogs.get(ident)
+            if dialog is None:
+                continue
+            target = folder / (ident + ".jpg")
+            empty = folder / (ident + ".none")
+            if target.is_file():
+                self.events.put({"kind": "avatar_ready", "id": ident, "path": str(target)})
+                continue
+            if empty.is_file():
+                # If a chat adds a photo later, retry after one day.
+                if time.time() - empty.stat().st_mtime < 24 * 3600:
+                    continue
+                empty.unlink(missing_ok=True)
+            if not getattr(getattr(dialog, "entity", None), "photo", None):
+                empty.touch(exist_ok=True)
+                continue
+            try:
+                # Small photo, in memory; safe from partial downloads.
+                blob = await asyncio.wait_for(
+                    self.client.download_profile_photo(dialog.entity, file=bytes, download_big=False),
+                    timeout=22,
+                )
+                if isinstance(blob, bytes) and 0 < len(blob) < 1024 * 1024:
+                    atomic_write(target, blob)
+                    self.events.put({"kind": "avatar_ready", "id": ident, "path": str(target)})
+                elif blob is None:
+                    empty.touch(exist_ok=True)
+            except Exception as exc:
+                # Don't retry aggressively on rate limit. Future visits may try again next session.
+                if type(exc).__name__ == "FloodWaitError":
+                    self._register_flood(getattr(exc, "seconds", 60))
+                    break
+                continue
+            await asyncio.sleep(0.12)
+
+    async def _op_mark_read(self, ids: list[str]):
+        """Mark selected dialogs as read and then verify counts with a fresh server snapshot.
+
+        A successful API response is not sufficient to claim that all unread counts
+        reached zero. Never hide partial failures or silently zero dialog counters.
+        """
+        from telethon.errors import FloodWaitError
+        if not self.client or not await self.client.is_user_authorized():
+            raise RuntimeError("Необходима авторизация Telegram")
+        ids = list(dict.fromkeys(str(ident) for ident in ids))
+        requested = len(ids)
+        # Cached dialog entities are reusable. Do not paginate 600+ dialogs on
+        # every 5-minute run: that was the largest avoidable source of FloodWait.
+        previous_dialogs = dict(self.dialogs)
+        if self._cooldown_remaining():
+            wait = self._cooldown_remaining()
+            return {"requested": requested, "processed": 0, "messages": 0, "skipped": 0,
+                    "already_read": 0, "missing": 0, "pending": requested, "verified": 0,
+                    "remaining": [], "verification_error": None,
+                    "errors": [f"Пауза запросов Telegram, осталось {wait} сек. Обработка отложена."],
+                    "flood_wait_seconds": 0, "cooldown_seconds": wait,
+                    "dialogs": [dialog_info(d) for d in self.dialogs.values()],
+                    "outcomes": {ident: "pending" for ident in ids}, "missing_details": []}
+        fresh_peer_mode = bool(self.dialogs) and callable(getattr(self.client, "__call__", None))
+        if not fresh_peer_mode:
+            try:
+                raw = await self.client.get_dialogs(limit=None)
+            except FloodWaitError as exc:
+                wait = max(1, int(exc.seconds))
+                pause = self._register_flood(wait)
+                return {"requested": requested, "processed": 0, "messages": 0, "skipped": 0,
+                        "already_read": 0, "missing": 0, "pending": requested, "verified": 0,
+                        "remaining": [], "verification_error": None,
+                        "errors": [f"Telegram требует паузу {wait} сек. Обработка остановлена."],
+                        "flood_wait_seconds": wait, "cooldown_seconds": pause,
+                        "dialogs": [dialog_info(d) for d in self.dialogs.values()],
+                        "outcomes": {ident: "pending" for ident in ids}, "missing_details": []}
+            active, _, self.excluded_reasons = split_active_dialogs(raw)
+            self.dialogs = {str(d.id): d for d in active}
+        attempted = []
+        outcomes = {}
+        errors = []
+        missing_details = []
+        already_read = 0
+        missing = 0
+        messages = 0
+        flood_wait_seconds = 0
+        visited = 0
+        verified = 0
+        remaining = []
+        forum_checked = 0
+        forum_topics_cleared = 0
+        forum_topics_remaining = 0
+        forum_topics_uncertain = []
+        forum_details = []
+        # get_dialogs is a snapshot and can disagree with a targeted server
+        # GetPeerDialogs query. Cross-check zero counts before deciding to skip.
+        authoritative = {}
+        preflight_mismatches = []
+        preflight_error = None
+        zero_ids = [ident for ident in ids if ident in self.dialogs and
+                    (fresh_peer_mode or int(self.dialogs[ident].unread_count or 0) == 0)]
+        if zero_ids and callable(getattr(self.client, "__call__", None)):
+            try:
+                authoritative = await self._op_refresh_unread_counts(zero_ids)
+                for ident, state in authoritative.items():
+                    if int(state.get("unread", 0)) > 0 or state.get("unread_mark", False):
+                        preflight_mismatches.append({
+                            "id": ident,
+                            "name": str(self.dialogs[ident].name)[:100],
+                            "snapshot": int(self.dialogs[ident].unread_count or 0),
+                            "server": int(state.get("unread", 0)),
+                        })
+            except FloodWaitError as exc:
+                wait = max(1, int(exc.seconds))
+                pause = self._register_flood(wait)
+                return {"requested": requested, "processed": 0, "messages": 0,
+                        "skipped": 0, "already_read": 0, "missing": 0,
+                        "pending": requested, "verified": 0,
+                        "remaining": [], "verification_error": None,
+                        "errors": [f"Telegram требует паузу {wait} сек. Обработка остановлена."],
+                        "flood_wait_seconds": wait, "cooldown_seconds": pause,
+                        "dialogs": [dialog_info(d) for d in self.dialogs.values()],
+                        "outcomes": {ident: "pending" for ident in ids},
+                        "missing_details": [], "preflight_mismatches": [],
+                        "preflight_error": "Ограничение Telegram до начала отметок"}
+            except Exception as exc:
+                preflight_error = safe_error(exc)
+            if not preflight_error:
+                missing_counts = set(zero_ids) - set(authoritative)
+                if missing_counts:
+                    preflight_error = ("Telegram не вернул сведения о " +
+                                       str(len(missing_counts)) + " чатах при предварительной сверке")
+            if not preflight_error:
+                # Update only counters returned by Telegram (not optimistic zeros).
+                for ident, state in authoritative.items():
+                    dialog = self.dialogs.get(ident)
+                    if dialog is not None:
+                        dialog.unread_count = int(state["unread"])
+                        raw_marker = getattr(dialog, "dialog", None)
+                        if raw_marker is not None:
+                            raw_marker.unread_mark = bool(state.get("unread_mark", False))
+            if preflight_error:
+                # Do not claim cached zeros were already read if the server check
+                # failed. Stop without writes so a new pass can be retried.
+                return {"requested": requested, "processed": 0, "messages": 0,
+                        "skipped": 0, "already_read": 0, "missing": 0,
+                        "pending": requested, "verified": 0,
+                        "remaining": [], "verification_error": None,
+                        "errors": ["Предварительная проверка Telegram не удалась: " + preflight_error],
+                        "flood_wait_seconds": 0,
+                        "dialogs": [dialog_info(d) for d in self.dialogs.values()],
+                        "outcomes": {ident: "pending" for ident in ids},
+                        "missing_details": [], "preflight_mismatches": [],
+                        "preflight_error": preflight_error}
+        for index, ident in enumerate(ids, start=1):
+            dialog = self.dialogs.get(ident)
+            if dialog is None:
+                missing += 1
+                old = previous_dialogs.get(ident)
+                label = str(getattr(old, "name", ident))[:90]
+                reason = self.excluded_reasons.get(ident)
+                missing_details.append({"id": ident, "name": label, "reason": reason})
+                outcomes[ident] = "inactive" if reason else "missing"
+                visited += 1
+            elif is_forum(dialog) and callable(getattr(self.client, "__call__", None)):
+                forum_checked += 1
+                try:
+                    topics_before = await self._get_forum_topics(dialog)
+                    summary_before = overview(topics_before)
+                    if summary_before['unread_topics']:
+                        written = await self._read_unread_forum_topics(dialog, topics_before)
+                        await asyncio.sleep(0.3)
+                        topics_after = await self._get_forum_topics(dialog)
+                        summary_after = overview(topics_after)
+                        forum_topics_cleared += max(0, summary_before['unread_topics'] - summary_after['unread_topics'])
+                        forum_topics_remaining += summary_after['unread_topics']
+                        forum_details.append({'id': ident, 'name': str(dialog.name)[:90],
+                            'before': summary_before, 'after': summary_after,
+                            'before_topics': topics_before, 'after_topics': topics_after})
+                        messages += summary_before['unread_messages']
+                        # A forum can also have a parent/General read marker.
+                        # Confirm both topic state and main-dialog state before success.
+                        parent_after = await self._op_refresh_unread_counts([ident])
+                        parent_state = parent_after.get(ident)
+                        if parent_state is None:
+                            raise RuntimeError('Telegram не вернул счётчик самой группы')
+                        if parent_state.get('unread', 0) or parent_state.get('unread_mark', False):
+                            acknowledged = await self.client.send_read_acknowledge(dialog.entity, max_id=0)
+                            if acknowledged is False:
+                                raise RuntimeError('Telegram не подтвердил отметку прочитанным')
+                            parent_after = await self._op_refresh_unread_counts([ident])
+                            parent_state = parent_after.get(ident)
+                        main_unread = None if parent_state is None else int(parent_state.get('unread', 0))
+                        main_mark = bool(parent_state.get('unread_mark', False)) if parent_state else False
+                        if summary_after['unread_topics'] or written['issues'] or main_unread != 0 or main_mark:
+                            outcomes[ident] = 'still_unread'
+                            remaining.append({'id': ident, 'name': str(dialog.name)[:90],
+                                'unread': summary_after['unread_messages'] + (main_unread or 0),
+                                'topics': summary_after['unread_topics']})
+                            for issue in written['issues']:
+                                forum_topics_uncertain.append(f'{dialog.name[:55]} / {issue}')
+                        else:
+                            outcomes[ident] = 'verified'
+                            attempted.append(ident)
+                            verified += 1
+                            dialog.unread_count = 0
+                    elif int(authoritative.get(ident, {}).get('unread', dialog.unread_count) or 0) > 0:
+                        # The global/General unread count is separate. Preserve
+                        # existing logic instead of wrongly claiming an empty forum.
+                        ack = await self.client.send_read_acknowledge(dialog.entity, max_id=0)
+                        if ack is False:
+                            raise RuntimeError('Telegram не подтвердил отметку прочитанным')
+                        fresh = await self._op_refresh_unread_counts([ident])
+                        if fresh.get(ident, {}).get('unread', 1) == 0:
+                            outcomes[ident] = 'verified'
+                            attempted.append(ident)
+                            verified += 1
+                        else:
+                            outcomes[ident] = 'still_unread'
+                            remaining.append({'id': ident, 'name': str(dialog.name)[:90],
+                                'unread': fresh.get(ident, {}).get('unread')})
+                    else:
+                        already_read += 1
+                        outcomes[ident] = 'already_read'
+                except FloodWaitError as exc:
+                    flood_wait_seconds = max(1, int(exc.seconds))
+                    self._register_flood(flood_wait_seconds)
+                    forum_topics_uncertain.append(f'{dialog.name[:65]}: Telegram запросил паузу')
+                    outcomes[ident] = 'pending'
+                    break
+                except Exception as exc:
+                    forum_topics_uncertain.append(f'{dialog.name[:65]}: {safe_error(exc)}')
+                    outcomes[ident] = 'failed'
+                visited += 1
+            elif not int(authoritative.get(ident, {}).get("unread", dialog.unread_count) or 0) and not (
+                    authoritative.get(ident, {}).get("unread_mark", False) or
+                    bool(getattr(getattr(dialog, "dialog", None), "unread_mark", False))):
+                already_read += 1
+                outcomes[ident] = "already_read"
+                visited += 1
+            else:
+                before_unread = int(authoritative.get(ident, {}).get("unread", dialog.unread_count) or 0)
+                try:
+                    acknowledged = await self.client.send_read_acknowledge(dialog.entity, max_id=0)
+                    if acknowledged is False:
+                        raise RuntimeError("Telegram не подтвердил отметку прочитанным")
+                except FloodWaitError as exc:
+                    flood_wait_seconds = max(1, int(exc.seconds))
+                    self._register_flood(flood_wait_seconds)
+                    errors.append(f"Telegram требует паузу {flood_wait_seconds} сек. Обработка остановлена.")
+                    outcomes[ident] = "pending"
+                    self.events.put({"kind": "progress", "index": index - 1, "total": requested,
+                                     "processed": len(attempted), "messages": messages})
+                    break
+                except Exception as exc:
+                    errors.append(f"{dialog.name[:80]}: {safe_error(exc)}")
+                    outcomes[ident] = "failed"
+                else:
+                    attempted.append(ident)
+                    outcomes[ident] = "unverified"
+                    messages += before_unread
+                visited += 1
+                await asyncio.sleep(0.2)
+            self.events.put({"kind": "progress", "index": index, "total": requested,
+                             "processed": len(attempted), "messages": messages})
+
+        # Verify with the server. No local optimistic unread_count=0 assignment.
+        verification_error = None
+        peers_to_verify = [ident for ident in attempted if not is_forum(self.dialogs.get(ident))]
+        if peers_to_verify:
+            try:
+                await asyncio.sleep(0.5)
+                # Prefer one small targeted read-only verification over a second
+                # pagination of all dialogs. Fall back only for fake/older clients.
+                fresh_verify = {}
+                if callable(getattr(self.client, "__call__", None)):
+                    fresh_verify = await self._op_refresh_unread_counts(peers_to_verify)
+                else:
+                    current = await self.client.get_dialogs(limit=None)
+                    active, _, self.excluded_reasons = split_active_dialogs(current)
+                    self.dialogs = {str(d.id): d for d in active}
+                for ident in peers_to_verify:
+                    d = self.dialogs.get(ident)
+                    if d is None or (fresh_peer_mode and ident not in fresh_verify):
+                        remaining.append({"id": ident, "name": str(getattr(d, "name", ident))[:100], "unread": None})
+                        outcomes[ident] = "missing_after"
+                    elif (int(fresh_verify.get(ident, {}).get("unread", d.unread_count) or 0) > 0 or
+                          bool(fresh_verify.get(ident, {}).get("unread_mark", getattr(getattr(d, "dialog", None), "unread_mark", False)))):
+                        outcomes[ident] = "still_unread"
+                        remaining.append({"id": ident, "name": str(d.name)[:100],
+                                          "unread": int(fresh_verify.get(ident, {}).get("unread", d.unread_count) or 0),
+                                          "marked_unread": bool(fresh_verify.get(ident, {}).get("unread_mark", getattr(getattr(d, "dialog", None), "unread_mark", False)))})
+                    else:
+                        verified += 1
+                        outcomes[ident] = "verified"
+                        if ident in fresh_verify:
+                            d.unread_count = 0
+                            raw_marker = getattr(d, "dialog", None)
+                            if raw_marker is not None:
+                                raw_marker.unread_mark = False
+            except FloodWaitError as exc:
+                verification_error = f"Telegram ограничил проверку результата на {int(exc.seconds)} сек."
+                flood_wait_seconds = max(flood_wait_seconds, max(1, int(exc.seconds)))
+                self._register_flood(flood_wait_seconds)
+            except Exception as exc:
+                verification_error = "Не удалось получить повторные счётчики: " + safe_error(exc)
+        for ident in ids:
+            outcomes.setdefault(ident, "pending")
+        skipped = already_read + missing
+        return {"requested": requested, "processed": len(attempted), "messages": messages,
+                "skipped": skipped, "already_read": already_read, "missing": missing,
+                "pending": requested - visited, "verified": verified,
+                "remaining": remaining, "verification_error": verification_error,
+                "errors": errors, "flood_wait_seconds": flood_wait_seconds,
+                "cooldown_seconds": self._cooldown_remaining(),
+                "dialogs": [dialog_info(d) for d in self.dialogs.values()],
+                "outcomes": outcomes, "missing_details": missing_details,
+                "preflight_mismatches": preflight_mismatches,
+                "preflight_error": preflight_error,
+                "forum_checked": forum_checked,
+                "forum_topics_cleared": forum_topics_cleared,
+                "forum_topics_remaining": forum_topics_remaining,
+                "forum_details": forum_details,
+                "forum_topics_uncertain": forum_topics_uncertain}
+
+    async def _op_logout(self):
+        if self.client:
+            try:
+                await self.client.log_out()
+            finally:
+                await self.client.disconnect()
+        self.client = None
+        self.dialogs = {}
+        self.excluded_reasons = {}
+        self._avatar_account_id = None
+        self.secrets.clear_session()
+        return {"ok": True}
+
+    async def _op_shutdown(self):
+        if self.client:
+            await self.client.disconnect()
+        self.client = None
+        return {"ok": True}
+
+    def shutdown(self) -> None:
+        if self.loop.is_closed() or not self.loop.is_running():
+            return
+        future = asyncio.run_coroutine_threadsafe(self._op_shutdown(), self.loop)
+        try:
+            future.result(timeout=4)
+        except Exception:
+            pass
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(timeout=2)
+
+
+def code_delivery_info(sent) -> dict:
+    """Safe UI labels extracted from MTProto SentCode, without exposing login tokens."""
+    typ = type(getattr(sent, "type", None)).__name__
+    next_typ = type(getattr(sent, "next_type", None)).__name__
+    channels = {
+        "SentCodeTypeApp": "telegram",
+        "SentCodeTypeSms": "sms",
+        "SentCodeTypeSmsWord": "sms",
+        "SentCodeTypeSmsPhrase": "sms",
+        "SentCodeTypeEmailCode": "email",
+        "SentCodeTypeSetUpEmailRequired": "email_setup",
+        "SentCodeTypeFragmentSms": "fragment",
+        "SentCodeTypeCall": "call",
+        "SentCodeTypeFlashCall": "call",
+        "SentCodeTypeMissedCall": "call",
+        "SentCodeTypeFirebaseSms": "official_mobile",
+    }
+    timeout = getattr(sent, "timeout", None)
+    return {
+        "delivery": channels.get(typ, "unknown"),
+        "next_delivery": channels.get(next_typ, "unknown"),
+        "wait_seconds": timeout if isinstance(timeout, int) and 0 <= timeout <= 3600 else None,
+    }
+
+
+def display_name(user) -> str:
+    first = getattr(user, "first_name", "") or ""
+    last = getattr(user, "last_name", "") or ""
+    return " ".join((first, last)).strip() or getattr(user, "username", None) or "Telegram"
+
+
+def dialog_info(dialog) -> dict:
+    if dialog.is_user:
+        # Telethon User.bot is the Telegram-provided account type flag.
+        # Regular users and bots must never share the same visibility option.
+        kind = "bot" if getattr(getattr(dialog, "entity", None), "bot", False) else "private"
+    elif dialog.is_group:
+        kind = "group"
+    else:
+        kind = "channel"
+    return {"id": str(dialog.id), "name": str(dialog.name or "Без названия"),
+            "kind": kind, "unread": int(dialog.unread_count or 0),
+            "unread_mark": bool(getattr(getattr(dialog, "dialog", None), "unread_mark", False)),
+            "is_forum": is_forum(dialog)}
+
+
+def safe_error(exc: Exception) -> str:
+    """Limit what is shown in the UI; do not forward unknown exception details."""
+    name = type(exc).__name__
+    if isinstance(exc, TelegramCooldownError):
+        return f"Ограничение Telegram: пауза запросов ещё {exc.seconds} сек."
+    known = {
+        "PhoneCodeInvalidError": "Неверный код Telegram",
+        "PhoneCodeExpiredError": "Срок действия кода истёк. Запросите новый",
+        "PhoneNumberInvalidError": "Некорректный номер телефона",
+        "PasswordHashInvalidError": "Неверный пароль двухэтапной аутентификации",
+        "ApiIdInvalidError": "Неверные api_id или api_hash",
+        "AuthKeyUnregisteredError": "Сессия устарела. Выполните вход повторно",
+        "PhoneNumberFloodError": "Telegram ограничил запросы кодов. Не повторяйте сразу, попробуйте позже или вход по QR",
+        "PhonePasswordFloodError": "Слишком много попыток входа. Подождите перед повтором",
+        "PhoneNumberBannedError": "Telegram заблокировал этот номер телефона",
+        "PhoneNumberAppSignupForbiddenError": "Для этого номера требуется вход через официальное приложение Telegram",
+        "ApiIdPublishedFloodError": "Этот API ID заблокирован Telegram. Создайте собственный API ID",
+        "UpdateAppToLoginError": "Telegram требует обновить приложение для входа",
+        "SmsCodeCreateFailedError": "Telegram не смог создать SMS-код. Попробуйте вход по QR",
+        "AuthRestartError": "Telegram требует заново начать вход",
+        "FloodWaitError": "Telegram ограничил частоту запросов. Повторите позже",
+        "ChannelPrivateError": "Нет доступа к каналу: он может быть закрытым или недоступным аккаунту",
+        "UserBannedInChannelError": "Для аккаунта ограничен доступ к этому каналу",
+        "PeerIdInvalidError": "Telegram не распознал идентификатор чата",
+        "ChatAdminRequiredError": "Telegram требует права администратора для этого действия",
+        "TimeoutError": "Тайм-аут соединения с Telegram",
+        "ConnectionError": "Ошибка подключения к Telegram",
+    }
+    if name in known:
+        return known[name]
+    if isinstance(exc, ValueError):
+        # Our own validation errors are whitelisted by origin of the caller.
+        return str(exc)[:180]
+    if isinstance(exc, RuntimeError) and str(exc) in (
+        "Telegram не подтвердил отметку прочитанным",
+        "Необходима авторизация Telegram", "Сначала подключитесь к Telegram API",
+        "Сначала запросите код Telegram", "Telegram не вернул данные для кода. Попробуйте вход по QR"):
+        return str(exc)
+    return f"{name}. Проверьте соединение и настройки"

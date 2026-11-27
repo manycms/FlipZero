@@ -1,0 +1,22 @@
+name: Bug report
+description: Report an issue with FlipZero
+title: "[Bug] "
+body:
+  - type: input
+    attributes:
+      label: FlipZero version
+      placeholder: "1.6.4"
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Windows version
+      placeholder: "Windows 11 x64"
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Steps to reproduce, expected and actual behavior
+      description: Use fictional or redacted data. Never include API credentials, login codes, session files or unredacted logs.
+    validations:
+      required: true

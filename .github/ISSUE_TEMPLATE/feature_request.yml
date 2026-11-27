@@ -1,0 +1,14 @@
+name: Feature request
+description: Suggest a change
+title: "[Feature] "
+body:
+  - type: textarea
+    attributes:
+      label: What problem would this solve?
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Suggested behavior
+    validations:
+      required: true
