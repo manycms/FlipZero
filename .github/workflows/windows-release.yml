@@ -38,7 +38,7 @@ jobs:
       - name: Install dependencies
         run: python -m tools.offline_build_dependencies
       - name: Run application tests
-        run: python -m pytest -q tests
+        run: python -m pytest -v tests
       - name: Build both Windows executables
         run: python tools/build_windows.py
       - name: Package verified executables
