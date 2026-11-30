@@ -16,6 +16,7 @@
 - Диагностика счётчиков и тем форум-групп, локальный журнал результатов и экспорт в TXT.
 - Работа в системном трее, автозапуск Windows по желанию.
 - Русский и английский языки, светлая и тёмная темы.
+- Smart Connect: настройка подключения до входа, MTProto classic/dd, Fake TLS, WEB и SOCKS5, импорт ссылок и списков прокси, проверка доступности. Публичные прокси используются только с согласия пользователя; доступность зависит от сети.
 
 <p align="center"><img src="screenshots/screen-dashboard.png" width="49%" alt="Обзор с вымышленными данными"> <img src="screenshots/screen-automation.png" width="49%" alt="Автоматизация"></p>
 
@@ -36,7 +37,7 @@ Windows 10/11 x64, интернет и аккаунт Telegram. Права ад�
 
 ## Сборка
 
-На Windows x64 установи Python 3.11–3.14. `install.bat` подготовит окружение, `start.bat` запустит приложение из исходников, `build-exe.bat` соберёт оба EXE. Для тестов: `python -m pip install -r requirements-build.txt`, затем `python -m pytest -q tests`.
+На Windows x64 установи Python 3.11–3.14. `install.bat` подготовит окружение, `start.bat` запустит приложение из исходников, `build-exe.bat` соберёт оба EXE. Для тестов: `python -m tools.offline_build_dependencies`, затем `python -m pytest -q tests`.
 
 [История изменений](CHANGELOG.md) · [Безопасность](SECURITY.md) · [MIT](LICENSE)
 

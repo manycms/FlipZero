@@ -26,7 +26,10 @@ def dialog(kind: str, ident: int = 42):
 
 class VersionTests(unittest.TestCase):
     def test_release_version(self):
-        self.assertEqual(APP_VERSION, '1.6.4')
+        self.assertRegex(APP_VERSION, r'^\d+\.\d+\.\d+$')
+        from pathlib import Path
+        changelog = (Path(__file__).resolve().parents[1] / 'CHANGELOG.md').read_text(encoding='utf-8')
+        self.assertIn(f'## {APP_VERSION}', changelog)
 
 
 class MenuTests(unittest.TestCase):

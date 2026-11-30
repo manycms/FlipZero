@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from cleaner.config import Settings, SettingsStore
 from cleaner.telemetry import PulseTelemetry, EVENT_URL
+from cleaner.version import APP_VERSION
 
 
 def test_opt_in_off_by_default_and_persisted():
@@ -36,11 +37,11 @@ def test_opt_in_events_and_local_id_cleanup():
             p.change_consent(True)
             assert len(captured)==1
             assert captured[0]['event']=='launch'
-            assert captured[0]['version']=='1.6.4'
+            assert captured[0]['version']==APP_VERSION
             ident=captured[0]['install_id']
             assert len(ident)==32 and path.exists()
             p.send('pass', mode='manual', issues=True)
-            assert captured[1]=={'event':'pass','install_id':ident,'version':'1.6.4','mode':'manual','issues':True}
+            assert captured[1]=={'event':'pass','install_id':ident,'version':APP_VERSION,'mode':'manual','issues':True}
             p.send('pass', mode='invalid')
             assert len(captured)==2
             p.heartbeat_if_due()

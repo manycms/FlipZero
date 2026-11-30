@@ -11,6 +11,8 @@ from pathlib import Path
 from .config import data_dir, atomic_write
 
 from .security import SecretStore
+from .smart_connect import (SmartConnector, ConnectionStore, SmartConnectionError,
+                            ProxyConfigError, RECONNECT_COOLDOWN, disconnect_client, network_error)
 from .dialog_filter import split_active_dialogs
 from .forum_topics import is_forum, topic_summary, page_offset, overview
 
@@ -36,6 +38,9 @@ class TelegramWorker:
         self.qr_task = None
         self._avatar_account_id = None
         self._cooldown_until = 0.0  # Shared minimum pause after Telegram FloodWait
+        self._connection_lock = asyncio.Lock()
+        self.smart_connect = SmartConnector(report=self._report_connection)
+        self._connection_credentials = None
         self.thread.start()
         if not self.ready.wait(timeout=5):
             raise RuntimeError("Не удалось запустить сетевой поток")
@@ -86,28 +91,104 @@ class TelegramWorker:
         fut.add_done_callback(on_done)
 
     async def _dispatch(self, operation: str, *args):
-        fn = getattr(self, f"_op_{operation}")
-        return await fn(*args)
+        # Serialise Telegram calls with connection replacement. Background avatar
+        # and unread jobs use the same lock, so no old session is used in parallel.
+        async with self._connection_lock:
+            manager = self.smart_connect
+            authenticated_ops = {"list_dialogs", "mark_read", "force_mark_one", "inspect_dialog",
+                                 "leave_dialog", "refresh_unread_counts"}
+            if manager.mode == "auto" and manager.authorized and operation in authenticated_ops:
+                disconnected = self.client is None or not self.client.is_connected()
+                if disconnected or manager.needs_switch:
+                    if time.monotonic() < manager.retry_after:
+                        raise SmartConnectionError("Переподключение отложено, повторите позднее / Reconnect cooling down")
+                    self._assert_not_cooled_down()
+                    if not manager.needs_switch:
+                        manager.mark_failed()
+                    try:
+                        await disconnect_client(self.client)
+                        self.client = None
+                        api_id, api_hash = self._connection_credentials
+                        session = self.secrets.load().get("session", "")
+                        if not session:
+                            manager.authorized = False
+                            raise SmartConnectionError("Сессия отсутствует. Подключитесь заново / Sign in again")
+                        connected = await manager.connect(manager.options, api_id, api_hash, session,
+                                                          require_authorized=True)
+                        self.client = connected.client
+                        # Keep a migrated DC/session only after Telegram confirms auth.
+                        saved_session = self.client.session.save()
+                        if saved_session and saved_session != session:
+                            self.secrets.save_session(saved_session)
+                    except Exception:
+                        manager.retry_after = time.monotonic() + RECONNECT_COOLDOWN
+                        raise
+            fn = getattr(self, f"_op_{operation}")
+            try:
+                if operation == "fetch_avatars":
+                    # Never delay a foreground action behind a long photo batch.
+                    if manager.mode == "auto" and manager.needs_switch:
+                        return None
+                    return await asyncio.wait_for(fn(*args), timeout=12)
+                return await fn(*args)
+            except Exception as exc:
+                if manager.mode == "auto" and manager.authorized and operation in authenticated_ops and network_error(exc):
+                    # Never replay writes automatically. The next normal operation
+                    # will try a different proxy, then continue with the same session.
+                    manager.mark_failed()
+                raise
 
     async def _op_connect(self, api_id: int, api_hash: str):
-        from telethon import TelegramClient
-        from telethon.sessions import StringSession
-        if self.client is not None:
-            await self.client.disconnect()
+        # Keep the Telegram session and API keys in the existing DPAPI store.
+        options = ConnectionStore().load()
+        self._assert_not_cooled_down()
+        await disconnect_client(self.client)
+        self.client = None
         self.dialogs = {}
         self.excluded_reasons = {}
         self._avatar_account_id = None
+        self.phone = ""
+        self.phone_code_hash = ""
+        self.smart_connect.authorized = False
+        self.smart_connect.needs_switch = False
+        self.smart_connect.label = ""
+        self.smart_connect.retry_after = 0.0
+        self.smart_connect.bad.clear()
+        self._connection_credentials = (api_id, api_hash)
         saved = self.secrets.load()
-        session = saved.get("session", "")
-        self.client = TelegramClient(StringSession(session), api_id, api_hash,
-                                     receive_updates=True, request_retries=3,
-                                     connection_retries=3, retry_delay=2,
-                                     flood_sleep_threshold=0)
-        await self.client.connect()
-        if await self.client.is_user_authorized():
-            me = await self.client.get_me()
-            return {"authorized": True, "name": display_name(me)}
-        return {"authorized": False}
+        connected = await self.smart_connect.connect(options, api_id, api_hash, saved.get("session", ""))
+        self.client = connected.client
+        if connected.user is not None:
+            new_session = self.client.session.save()
+            if new_session and new_session != saved.get("session", ""):
+                self.secrets.save_session(new_session)
+            return {"authorized": True, "name": display_name(connected.user), "connection": connected.label}
+        return {"authorized": False, "connection": connected.label}
+
+    async def _op_test_connection(self, api_id: int, api_hash: str, options):
+        # Independent, unauthorised test session. Never send phone/code/2FA or
+        # replace the authenticated client, and never persist its auth key.
+        self._assert_not_cooled_down()
+        checker = SmartConnector(report=self._report_connection)
+        result = await checker.connect(options, api_id, api_hash, "", probe=True, refresh=False)
+        await disconnect_client(result.client)
+        return {"label": result.label, "milliseconds": result.milliseconds, "attempts": result.attempts}
+
+    async def _op_scan_proxies(self, api_id, api_hash, options, stop_event):
+        self._assert_not_cooled_down()
+        checker=SmartConnector(report=self._report_connection)
+        return await checker.scan(options,api_id,api_hash,stopped=stop_event.is_set,
+            row=lambda item:self.events.put({'kind':'proxy_scan_row','item':item}))
+
+    def _report_connection(self, message: str):
+        self.events.put({"kind": "connection_status", "message": message})
+
+    def _proxy_network_failed(self, exc: BaseException) -> bool:
+        manager = getattr(self, "smart_connect", None)
+        if manager is not None and manager.mode == "auto" and manager.authorized and network_error(exc):
+            manager.mark_failed()
+            return True
+        return False
 
     def cancel_qr(self) -> None:
         """Stop QR confirmation without disconnecting the Telegram session."""
@@ -169,6 +250,8 @@ class TelegramWorker:
 
     def _persist_session(self) -> None:
         self.secrets.save_session(self.client.session.save())
+        if hasattr(self, "smart_connect"):
+            self.smart_connect.authorized = True
 
     async def _op_list_dialogs(self):
         if not self.client or not await self.client.is_user_authorized():
@@ -226,7 +309,7 @@ class TelegramWorker:
             self.events.put({"kind": "unread_counts_error", "generation": generation,
                              "error": "Нет соединения с Telegram"})
             return
-        future = asyncio.run_coroutine_threadsafe(self._op_refresh_unread_counts(ids), self.loop)
+        future = asyncio.run_coroutine_threadsafe(self._dispatch("refresh_unread_counts", ids), self.loop)
 
         def completed(fut):
             try:
@@ -332,6 +415,8 @@ class TelegramWorker:
                 if type(exc).__name__ == 'FloodWaitError':
                     self._register_flood(getattr(exc, 'seconds', 60))
                     raise
+                if self._proxy_network_failed(exc):
+                    raise
                 issues.append(f'{topic["name"]}: {safe_error(exc)}')
             await asyncio.sleep(0.2)
         if len(candidates) > max_reads:
@@ -376,6 +461,7 @@ class TelegramWorker:
             try:
                 topic_details = await self._get_forum_topics(d)
             except Exception as exc:
+                self._proxy_network_failed(exc)
                 topic_error = safe_error(exc)
         return {
             "id": ident,
@@ -412,6 +498,7 @@ class TelegramWorker:
         try:
             counts = await self._op_refresh_unread_counts([ident])
         except Exception as exc:
+            self._proxy_network_failed(exc)
             return {"id": ident, "name": str(d.name)[:100], "verified": False,
                     "unread": None, "unread_mark": None, "reason": safe_error(exc)}
         info = counts.get(ident)
@@ -430,7 +517,7 @@ class TelegramWorker:
         if not ids or not self.loop.is_running():
             self.events.put({"kind": "avatar_batch_done"})
             return
-        future = asyncio.run_coroutine_threadsafe(self._op_fetch_avatars(ids), self.loop)
+        future = asyncio.run_coroutine_threadsafe(self._dispatch("fetch_avatars", ids), self.loop)
         def complete(fut):
             # Avatar failure must never block the main chat actions.
             try:
@@ -574,6 +661,7 @@ class TelegramWorker:
                         "missing_details": [], "preflight_mismatches": [],
                         "preflight_error": "Ограничение Telegram до начала отметок"}
             except Exception as exc:
+                self._proxy_network_failed(exc)
                 preflight_error = safe_error(exc)
             if not preflight_error:
                 missing_counts = set(zero_ids) - set(authoritative)
@@ -681,6 +769,9 @@ class TelegramWorker:
                 except Exception as exc:
                     forum_topics_uncertain.append(f'{dialog.name[:65]}: {safe_error(exc)}')
                     outcomes[ident] = 'failed'
+                    if self._proxy_network_failed(exc):
+                        visited += 1
+                        break
                 visited += 1
             elif not int(authoritative.get(ident, {}).get("unread", dialog.unread_count) or 0) and not (
                     authoritative.get(ident, {}).get("unread_mark", False) or
@@ -705,6 +796,9 @@ class TelegramWorker:
                 except Exception as exc:
                     errors.append(f"{dialog.name[:80]}: {safe_error(exc)}")
                     outcomes[ident] = "failed"
+                    if self._proxy_network_failed(exc):
+                        visited += 1
+                        break
                 else:
                     attempted.append(ident)
                     outcomes[ident] = "unverified"
@@ -753,6 +847,7 @@ class TelegramWorker:
                 flood_wait_seconds = max(flood_wait_seconds, max(1, int(exc.seconds)))
                 self._register_flood(flood_wait_seconds)
             except Exception as exc:
+                self._proxy_network_failed(exc)
                 verification_error = "Не удалось получить повторные счётчики: " + safe_error(exc)
         for ident in ids:
             outcomes.setdefault(ident, "pending")
@@ -784,6 +879,10 @@ class TelegramWorker:
         self.excluded_reasons = {}
         self._avatar_account_id = None
         self.secrets.clear_session()
+        if hasattr(self, "smart_connect"):
+            self.smart_connect.authorized = False
+            self.smart_connect.needs_switch = False
+            self.smart_connect.label = ""
         return {"ok": True}
 
     async def _op_shutdown(self):
@@ -853,6 +952,8 @@ def dialog_info(dialog) -> dict:
 def safe_error(exc: Exception) -> str:
     """Limit what is shown in the UI; do not forward unknown exception details."""
     name = type(exc).__name__
+    if isinstance(exc, (SmartConnectionError, ProxyConfigError)):
+        return str(exc)[:240]
     if isinstance(exc, TelegramCooldownError):
         return f"Ограничение Telegram: пауза запросов ещё {exc.seconds} сек."
     known = {

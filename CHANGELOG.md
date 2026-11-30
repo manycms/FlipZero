@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.7.2 (2026-11-30)
+
+- Proxy Manager: direct/VPN, SOCKS5, MTProto classic/dd, Fake TLS (ee) and WEB proxy connection modes.
+- Import Telegram proxy links, local lists and editable HTTPS sources; check up to 2,000 unique candidates, show progress and cancel checks.
+- Configure a connection before Telegram login. Offline fallback candidates and last working proxy are available; public proxy use requires consent and is never guaranteed to work in every network.
+- Local, SHA-256-verified asyncio python-socks dependency; no new install-time download is needed for this dependency.
+
+## 1.7.1 (2026-11-30)
+
+- Configure proxies before login; bundled offline candidates, TXT import and saved connection options.
+
+## 1.7.0 (2026-11-30)
+
+- Smart Connect: MTProto and SOCKS5, opt-in automatic selection, Telegram RPC checks and reconnection without replaying mark-read commands.
+
 ## 1.6.4 (2026-11-22)
 
 - Optional usage statistics (off by default), with explicit consent in Settings.

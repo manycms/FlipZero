@@ -3,3 +3,4 @@ qrcode[pil]>=8.0,<9
 pystray>=0.19.5,<0.20
 
 cryptography>=44,<47
+python-socks[asyncio]>=2.7,<3

@@ -1,0 +1,29 @@
+Upstream tag: v2.7.3
+Commit: 0f573c4b35ef65c38e6ead5514e716e24820511c
+Verified against the upstream GitHub tree. Included Python package files only.
+
+001a63297bd786fcdaab6c74e978d4d3a4af8481  python_socks/__init__.py
+85812ed0eaf7f417ac449c9ba21ddfcc1399e6d0  python_socks/_abc.py
+e69de29bb2d1d6434b8b29ae775ad8c2e48c5391  python_socks/_connectors/__init__.py
+785d7efda9946d0c5f11b1c77e7c3ef76b07700f  python_socks/_connectors/abc.py
+fc2a3daaaf0a0f8e734eb190f640da1015f795ca  python_socks/_connectors/factory_async.py
+7f02b89e2751bf40136dcb0356f89fd5519d455e  python_socks/_connectors/http_async.py
+f9c36261669fa59ba4f478349251ddae1eb0b2ad  python_socks/_connectors/socks4_async.py
+d7abaf40fd8162802e34652e13fe17b3aa9eb41b  python_socks/_connectors/socks5_async.py
+3b3a7c84ac354bf938922fe8f1d40252e9af4573  python_socks/_errors.py
+365d4e1c7631816e50c5cb29f0acc56bb72f35fc  python_socks/_helpers.py
+e69de29bb2d1d6434b8b29ae775ad8c2e48c5391  python_socks/_protocols/__init__.py
+2bf087578b2fb4752ca751e7d85abec7b7e080f8  python_socks/_protocols/errors.py
+be762e9d739d534b05806b5202e2ad667548655f  python_socks/_protocols/http.py
+b8a852831020ddfa503def0f62a10767de6fd39d  python_socks/_protocols/socks4.py
+cfc2d0238ca45916641963599173da39fb1587b7  python_socks/_protocols/socks5.py
+f8a8e0a39b907b0cbe8beca85561919ed16f1fcd  python_socks/_types.py
+a9169367ec2ad53a0f590249cba39fe5bc95cc99  python_socks/_version.py
+9dd7dcff7f0a3d17142c2c26b75ed3668904e09e  python_socks/async_/__init__.py
+9320677ea24cfb2fbf407bb93753038e778b7132  python_socks/async_/_proxy_chain.py
+56a682a209a08b1a1ce2bca9fba4701d402e994e  python_socks/async_/asyncio/__init__.py
+f5527e47716a95c70330cd493531b0aa435536ee  python_socks/async_/asyncio/_connect.py
+bce6d07d9cbcdbdb728db6852867aac767f9b091  python_socks/async_/asyncio/_proxy.py
+f5daaf9425fbb6431582447965746b2a6955a644  python_socks/async_/asyncio/_resolver.py
+d476dd4ae01cc262202a3dd386e9743e24c929ff  python_socks/async_/asyncio/_stream.py
+e69de29bb2d1d6434b8b29ae775ad8c2e48c5391  python_socks/py.typed

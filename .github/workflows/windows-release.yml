@@ -25,7 +25,9 @@ jobs:
           python-version: '3.12'
           architecture: x64
           cache: pip
-          cache-dependency-path: requirements-build.txt
+          cache-dependency-path: |
+            requirements-build.txt
+            requirements.txt
       - id: version
         shell: pwsh
         run: |
@@ -34,7 +36,7 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") { throw 'Tag does not match APP_VERSION' }
           "version=$version" >> $env:GITHUB_OUTPUT
       - name: Install dependencies
-        run: python -m pip install -r requirements-build.txt
+        run: python -m tools.offline_build_dependencies
       - name: Run application tests
         run: python -m pytest -q tests
       - name: Build both Windows executables

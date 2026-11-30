@@ -21,6 +21,8 @@ from .run_state import LastPassStore, pass_completed
 from .telemetry import PulseTelemetry
 from .security import SecretStore
 from .service import TelegramWorker
+from .smart_connect_ui import ConnectionDialog
+from .smart_connect import ConnectionStore
 from .windows import set_startup, startup_enabled
 from .chat_list import VirtualChatList, filtered_dialogs
 from .log_view import JournalPanel
@@ -107,6 +109,7 @@ class CleanerUI:
         self.avatar_batch_busy = False
         self.authorized = False
         self.busy = ""
+        self._connection_retry_pending = False
         self.auto_deadline: float | None = None
         self.account_name = ""
         self.login_stage = 0
@@ -336,8 +339,11 @@ class CleanerUI:
                 pass
             self.avatar_pending_timer = None
         self._style()
+        panel = getattr(self, "connection_dialog", None)
+        keep = panel.window if panel is not None and not panel.closed else None
         for widget in self.root.winfo_children():
-            widget.destroy()
+            if widget is not keep:
+                widget.destroy()
         self.nav_buttons = {}
         self.pages = {}
         self.root.title(f"FlipZero {APP_VERSION}")
@@ -599,7 +605,16 @@ class CleanerUI:
         c = tk.Frame(card, bg=self.p["surface"])
         c.pack(fill="x", padx=28, pady=22)
 
-        self._label(c, self.t("1. Данные Telegram API", "1. Telegram API credentials"), size=14, bold=True).pack(anchor="w")
+        if self.login_stage == 0:
+            self._label(c, self.t("1. Способ подключения", "1. Connection method"), size=14, bold=True).pack(anchor="w")
+            self._label(c, self.t("Нет VPN? Настройте бесплатный MTProto до входа в Telegram.",
+                                  "No VPN? Set up free MTProto before signing in to Telegram."),
+                        color=self.p["muted"], wraplength=680).pack(anchor="w", pady=(4, 8))
+            self._btn(c, self.t("Настроить подключение / прокси", "Configure connection / proxy"),
+                      self._open_connection_settings, primary=True).pack(anchor="w", pady=(0, 16))
+            self._label(c, self.t("2. Данные Telegram API", "2. Telegram API credentials"), size=14, bold=True).pack(anchor="w")
+        else:
+            self._label(c, self.t("Данные Telegram API", "Telegram API credentials"), size=14, bold=True).pack(anchor="w")
         self._label(c, self.t("Получите личные API ID и API Hash на my.telegram.org", "Get your API ID and API Hash at my.telegram.org"),
                     color=self.p["muted"]).pack(anchor="w", pady=(4, 14))
         fields = tk.Frame(c, bg=self.p["surface"])
@@ -622,6 +637,8 @@ class CleanerUI:
         self._btn(actions, self.t("Сбросить сессию", "Reset session"), self._reset_session, padx=14).pack(side="left")
 
         if self.login_stage >= 1:
+            self._btn(actions, self.t("Подключение / прокси", "Connection / proxy"),
+                      self._open_connection_settings, padx=12).pack(side="left", padx=(10, 0))
             divider = tk.Frame(c, height=1, bg=self.p["border"])
             divider.pack(fill="x", pady=(20, 18))
             auth = tk.Frame(c, bg=self.p["surface"])
@@ -631,7 +648,7 @@ class CleanerUI:
             right_auth = tk.Frame(auth, bg=self.p["surface"])
             right_auth.pack(side="left", fill="y")
 
-            self._label(left_auth, self.t("2. Вход в аккаунт", "2. Sign in"), size=14, bold=True).pack(anchor="w")
+            self._label(left_auth, self.t("Вход в аккаунт", "Sign in"), size=14, bold=True).pack(anchor="w")
             self._label(left_auth, self.t("Код может прийти не по SMS, а в служебный чат Telegram на другом устройстве.",
                                           "The code may arrive in the Telegram service chat on another device, not by SMS."),
                         color=self.p["muted"], wraplength=520).pack(anchor="w", pady=(4, 12))
@@ -664,7 +681,7 @@ class CleanerUI:
             divider.pack(fill="x", pady=(20, 16))
             code_area = tk.Frame(c, bg=self.p["surface"])
             code_area.pack(fill="x")
-            self._label(code_area, self.t("3. Код подтверждения", "3. Confirmation code"), size=14, bold=True).pack(anchor="w")
+            self._label(code_area, self.t("Код подтверждения", "Confirmation code"), size=14, bold=True).pack(anchor="w")
             self._label(code_area, self.t("Введите код из Telegram, SMS или другого канала, который указал Telegram.",
                                           "Enter the code from Telegram, SMS or the channel indicated by Telegram."), color=self.p["muted"]).pack(anchor="w", pady=(4, 10))
             code_row = tk.Frame(code_area, bg=self.p["surface"])
@@ -676,7 +693,7 @@ class CleanerUI:
         if self.login_stage >= 3:
             divider = tk.Frame(c, height=1, bg=self.p["border"])
             divider.pack(fill="x", pady=(20, 16))
-            self._label(c, self.t("4. Пароль 2FA", "4. 2FA password"), size=14, bold=True).pack(anchor="w")
+            self._label(c, self.t("Пароль 2FA", "2FA password"), size=14, bold=True).pack(anchor="w")
             self._label(c, self.t("Введите пароль двухэтапной аутентификации Telegram.",
                                   "Enter your Telegram two-step verification password."), color=self.p["muted"]).pack(anchor="w", pady=(4, 10))
             pass_row = tk.Frame(c, bg=self.p["surface"])
@@ -1380,6 +1397,17 @@ class CleanerUI:
                   self._quit_application, padx=14, pady=8).pack(side="left", padx=(10, 0))
         self._update_settings_buttons()
 
+        connection_card = self._card(content)
+        connection_card.pack(fill="x", pady=(0, 12))
+        connection_area = tk.Frame(connection_card, bg=self.p["surface"])
+        connection_area.pack(fill="x", padx=20, pady=15)
+        self._label(connection_area, self.t("Подключение к Telegram", "Telegram connection"), size=13, bold=True).pack(anchor="w", pady=(0, 7))
+        self._label(connection_area, self.t("Smart Connect: MTProto, SOCKS5, автоматический подбор или VPN.",
+                                            "Smart Connect: MTProto, SOCKS5, automatic selection or VPN."),
+                    size=10, color=self.p["muted"], wraplength=680).pack(anchor="w", pady=(0, 9))
+        self._btn(connection_area, self.t("Настроить подключение", "Configure connection"),
+                  self._open_connection_settings, primary=True, padx=14, pady=8).pack(anchor="w")
+
         updates_card = self._card(content)
         updates_card.pack(fill="x", pady=(0, 12))
         uc = tk.Frame(updates_card, bg=self.p["surface"])
@@ -1931,6 +1959,17 @@ class CleanerUI:
     def _set_status(self, message):
         self.status_var.set(message)
 
+    def _open_connection_settings(self):
+        if self.busy and self.busy != "connect":
+            self._set_status(self.t("Дождитесь завершения текущей операции.", "Another operation is running."))
+            return
+        panel = getattr(self, "connection_dialog", None)
+        if panel is not None and not panel.closed and panel.window.winfo_exists():
+            panel.window.lift()
+            panel.window.focus_force()
+            return
+        self.connection_dialog = ConnectionDialog(self)
+
     def _autoconnect(self):
         try:
             saved = self.secret_store.load()
@@ -1940,8 +1979,21 @@ class CleanerUI:
             return
         self.api_id_var.set(saved.get("api_id", ""))
         self.api_hash_var.set(saved.get("api_hash", ""))
+        if self.busy or self.authorized:
+            return
         if saved.get("session") and saved.get("api_id") and saved.get("api_hash"):
-            self._connect()
+            if not ConnectionStore().configured():
+                self._open_connection_settings()
+            else:
+                self._connect()
+
+    def _retry_saved_connection(self):
+        if not getattr(self, "_connection_retry_pending", False):
+            return False
+        self._connection_retry_pending = False
+        self._clear_busy()
+        self._connect()
+        return True
 
     def _set_busy(self, operation):
         self.busy = operation
@@ -1965,6 +2017,9 @@ class CleanerUI:
         return True
 
     def _connect(self):
+        if not ConnectionStore().configured():
+            self._open_connection_settings()
+            return
         api_id = sanitize_credential(self.api_id_var.get())
         api_hash = sanitize_credential(self.api_hash_var.get())
         self.api_id_var.set(api_id)
@@ -2140,7 +2195,18 @@ class CleanerUI:
             while True:
                 event = self.events.get_nowait()
                 kind = event.get("kind")
-                if kind == "progress":
+                if kind == "connection_status":
+                    self._set_status(event["message"])
+                    panel = getattr(self, "connection_dialog", None)
+                    if panel is not None and not panel.closed and panel.testing:
+                        panel.status.set(event["message"])
+                        if getattr(panel,"scan_window",None) is not None and panel.scan_window.winfo_exists() and not panel.scan_stop.is_set():
+                            panel.scan_status.set(event["message"])
+                elif kind == "proxy_scan_row":
+                    panel=getattr(self,"connection_dialog",None)
+                    if panel is not None and not panel.closed:
+                        panel.scan_row(event["item"])
+                elif kind == "progress":
                     if hasattr(self, "progress"):
                         self.progress.configure(maximum=max(1, event["total"]), value=event["index"])
                         self.progress_var.set(self.t(
@@ -2173,6 +2239,28 @@ class CleanerUI:
                     self.avatar_batch_busy = False
                     self._on_visible_avatar_ids(())
                 elif kind == "error":
+                    if event.get("operation") == "connect" and self._retry_saved_connection():
+                        continue
+                    if event.get("operation") == "scan_proxies":
+                        self._clear_busy()
+                        panel=getattr(self,"connection_dialog",None)
+                        if panel is not None and not panel.closed:
+                            panel.scan_result(error=event["error"])
+                        self._set_status(event["error"])
+                        continue
+                    if event.get("operation") == "test_connection":
+                        self._clear_busy()
+                        panel = getattr(self, "connection_dialog", None)
+                        if panel is not None and not panel.closed:
+                            panel.result(error=event["error"])
+                        self._set_status(event["error"])
+                        continue
+                    if event.get("operation") == "connect":
+                        self.authorized = False
+                        self.login_stage = 0
+                        self.auto_deadline = None
+                        self.account_name = ""
+                        self._render()
                     if event.get("operation") == "mark_read" and getattr(self, "_diag_mark_pending_id", None):
                         panel = getattr(self, "diagnostics_window", None)
                         if panel is not None and panel.winfo_exists():
@@ -2190,13 +2278,24 @@ class CleanerUI:
                     else:
                         self._set_status(self.t("Ошибка: ", "Error: ") + event["error"])
                         self._log(event["operation"] + ": " + event["error"], mode="error")
-                    if event["operation"] in ("connect", "request_code", "qr_login", "sign_in_code", "sign_in_password", "leave_dialog"):
+                    if event["operation"] == "connect":
+                        panel = getattr(self, "connection_dialog", None)
+                        if panel is not None and not panel.closed and panel.window.winfo_exists():
+                            panel.status.set(event["error"])
+                        else:
+                            self._open_connection_settings()
+                            panel = getattr(self, "connection_dialog", None)
+                            if panel is not None and not panel.closed:
+                                panel.status.set(event["error"])
+                    elif event["operation"] in ("request_code", "qr_login", "sign_in_code", "sign_in_password", "leave_dialog"):
                         messagebox.showerror("FlipZero", event["error"])
                     if event["operation"] == "mark_read" and self.settings.auto_enabled:
                         self._schedule_next()
                     if event["operation"] in ("sign_in_code", "sign_in_password"):
                         self.password_var.set("")
                 elif kind == "done":
+                    if event.get("operation") == "connect" and self._retry_saved_connection():
+                        continue
                     self._clear_busy()
                     self._on_done(event["operation"], event["result"])
         except queue.Empty:
@@ -2218,10 +2317,23 @@ class CleanerUI:
         self.root.after(500, self._poll)
 
     def _on_done(self, op, result):
-        if op == "connect":
+        if op == "scan_proxies":
+            panel=getattr(self,"connection_dialog",None)
+            if panel is not None and not panel.closed:
+                panel.scan_result(result=result)
+            self._set_status("Proxy scan: "+result.get("label",""))
+        elif op == "test_connection":
+            panel = getattr(self, "connection_dialog", None)
+            if panel is not None and not panel.closed:
+                panel.result(result=result)
+            self._set_status(self.t("Проверка Telegram завершена: ", "Telegram check completed: ") + result["label"])
+        elif op == "connect":
             if result["authorized"]:
                 self._authorized(result["name"])
             else:
+                self.authorized = False
+                self.account_name = ""
+                self.auto_deadline = None
                 self.login_stage = 1
                 self._render()
                 self._set_status(self.t("Введите номер телефона", "Enter your phone number"))

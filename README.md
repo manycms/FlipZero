@@ -25,6 +25,7 @@ I subscribe to Telegram channels that I don't need to read every day. Instead of
 - Check unread counters and forum topics, view operation results in the local journal, and export the journal.
 - Run in the Windows notification area, with optional Windows startup.
 - Use English or Russian, with light and dark themes.
+- Configure Smart Connect before login: direct/VPN, SOCKS5, MTProto classic/dd, Fake TLS and WEB proxy transports; import proxy links or lists and check availability. Public proxy use is opt-in and connectivity depends on your network.
 
 <p align="center">
   <img src="screenshots/screen-dashboard.png" alt="Dashboard with demo counters" width="49%">
@@ -42,7 +43,7 @@ I subscribe to Telegram channels that I don't need to read every day. Instead of
 
 ## Privacy and safety
 
-Mark-read operations do not delete messages. Separate context-menu commands for leaving or removing conversations have confirmation and are not part of automation. Selected, hidden and protected chat settings are stored locally. API credentials and Telegram sessions are encrypted with Windows DPAPI. The application connects directly to Telegram; it is not an official Telegram product.
+Mark-read operations do not delete messages. Separate context-menu commands for leaving or removing conversations have confirmation and are not part of automation. Selected, hidden and protected chat settings are stored locally. API credentials and Telegram sessions are encrypted with Windows DPAPI. The application connects to Telegram directly or through the configured proxy; it is not an official Telegram product.
 
 Optional Pulse usage statistics are off by default. If enabled, the application sends a random installation ID, version, event type and limited run metadata to the official website, without Telegram IDs, chat names, message content or logs. Updates use the official site's signed manifest and verify the archive. See [SECURITY.md](SECURITY.md) for details.
 
@@ -51,7 +52,7 @@ Optional Pulse usage statistics are off by default. If enabled, the application 
 On Windows x64, install Python 3.11–3.14. Run `install.bat`, then `start.bat` to run the application from source. To build both executables, run `build-exe.bat`. The build logs are local; the verified files are staged in `build/release-stage/` and copied to `dist/` when possible.
 
 ```powershell
-python -m pip install -r requirements-build.txt
+python -m tools.offline_build_dependencies
 python -m pytest -q tests
 ```
 

@@ -96,11 +96,11 @@ def build_commands(python: Path, root: Path, *, dist_dir: Path | None = None) ->
     py = str(python)
     output = ["--distpath", str(dist_dir)] if dist_dir is not None else []
     return [
-        ("Install build dependencies", [py, "-m", "pip", "install", "-r", "requirements-build.txt"]),
+        ("Install build dependencies", [py, "-m", "tools.offline_build_dependencies"]),
         ("Verify dependency consistency", [py, "-m", "pip", "check"]),
         ("Build FlipZero.exe", [
             py, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--windowed",
-            "--collect-submodules", "pystray", "--name", "FlipZero",
+            "--collect-submodules", "pystray", "--collect-submodules", "python_socks", "--name", "FlipZero",
             "--icon", str(root / "assets" / "FlipZero.ico"),
             "--version-file", str(root / "build" / "version-info" / "FlipZero.txt"),
             "--add-data", "assets;assets", *output, "main.py",
