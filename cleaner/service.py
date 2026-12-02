@@ -17,6 +17,18 @@ from .dialog_filter import split_active_dialogs
 from .forum_topics import is_forum, topic_summary, page_offset, overview
 
 
+# Telethon's constructor timeout limits socket connection, not RPC response time.
+# A half-open proxy can keep an RPC pending indefinitely; use explicit deadlines.
+RPC_TIMEOUT = 20
+DIALOGS_TOTAL_TIMEOUT = 120
+BACKGROUND_COUNTS_TIMEOUT = 25
+
+
+async def _telegram_rpc(awaitable, timeout=None):
+    async with asyncio.timeout(RPC_TIMEOUT if timeout is None else timeout):
+        return await awaitable
+
+
 class TelegramCooldownError(RuntimeError):
     def __init__(self, seconds: int):
         self.seconds = int(seconds)
@@ -86,59 +98,85 @@ class TelegramWorker:
                 if type(exc).__name__ == "FloodWaitError" and hasattr(exc, "seconds"):
                     self._register_flood(exc.seconds)
                 # Never log login codes, API hashes, or session strings.
+                manager = self.smart_connect
+                retryable = (operation == "list_dialogs" and manager.mode == "auto"
+                             and manager.authorized and manager.needs_switch
+                             and not isinstance(exc, TelegramCooldownError)
+                             and type(exc).__name__ != "FloodWaitError")
                 self.events.put({"kind": "error", "operation": operation,
-                                 "error": safe_error(exc)})
+                                 "error": safe_error(exc), "retryable": retryable})
         fut.add_done_callback(on_done)
 
+    async def _recover_auto_connection(self):
+        """Keep the old auth key, close its transport, then select ONE new route."""
+        manager = self.smart_connect
+        if time.monotonic() < manager.retry_after:
+            raise SmartConnectionError("Переподключение отложено, повторите позднее / Reconnect cooling down")
+        self._assert_not_cooled_down()
+        if not manager.needs_switch:
+            manager.mark_failed()
+        try:
+            if getattr(self, "events", None) is not None:
+                self._report_connection("Прокси не отвечает. Ищем другой / Proxy stalled. Reconnecting")
+            await disconnect_client(self.client)
+            self.client = None
+            api_id, api_hash = self._connection_credentials
+            session = self.secrets.load().get("session", "")
+            if not session:
+                manager.authorized = False
+                raise SmartConnectionError("Сессия отсутствует. Подключитесь заново / Sign in again")
+            connected = await manager.connect(manager.options, api_id, api_hash, session,
+                                              require_authorized=True)
+            self.client = connected.client
+            saved_session = self.client.session.save()
+            if saved_session and saved_session != session:
+                self.secrets.save_session(saved_session)
+        except Exception:
+            manager.retry_after = time.monotonic() + RECONNECT_COOLDOWN
+            raise
+
     async def _dispatch(self, operation: str, *args):
-        # Serialise Telegram calls with connection replacement. Background avatar
-        # and unread jobs use the same lock, so no old session is used in parallel.
+        # Never use the same Telegram session on two routes concurrently.
         async with self._connection_lock:
             manager = self.smart_connect
             authenticated_ops = {"list_dialogs", "mark_read", "force_mark_one", "inspect_dialog",
                                  "leave_dialog", "refresh_unread_counts"}
-            if manager.mode == "auto" and manager.authorized and operation in authenticated_ops:
-                disconnected = self.client is None or not self.client.is_connected()
-                if disconnected or manager.needs_switch:
-                    if time.monotonic() < manager.retry_after:
-                        raise SmartConnectionError("Переподключение отложено, повторите позднее / Reconnect cooling down")
-                    self._assert_not_cooled_down()
-                    if not manager.needs_switch:
-                        manager.mark_failed()
-                    try:
-                        await disconnect_client(self.client)
-                        self.client = None
-                        api_id, api_hash = self._connection_credentials
-                        session = self.secrets.load().get("session", "")
-                        if not session:
-                            manager.authorized = False
-                            raise SmartConnectionError("Сессия отсутствует. Подключитесь заново / Sign in again")
-                        connected = await manager.connect(manager.options, api_id, api_hash, session,
-                                                          require_authorized=True)
-                        self.client = connected.client
-                        # Keep a migrated DC/session only after Telegram confirms auth.
-                        saved_session = self.client.session.save()
-                        if saved_session and saved_session != session:
-                            self.secrets.save_session(saved_session)
-                    except Exception:
-                        manager.retry_after = time.monotonic() + RECONNECT_COOLDOWN
-                        raise
+            auto = manager.mode == "auto" and manager.authorized and operation in authenticated_ops
+            recovered = False
+            if auto and (self.client is None or not self.client.is_connected() or manager.needs_switch):
+                # A silent background poll must not hold up the next foreground action
+                # by starting a potentially long search for a different proxy.
+                if operation == "refresh_unread_counts":
+                    manager.mark_failed()
+                    raise SmartConnectionError("Прокси требует переподключения / Reconnect required")
+                await self._recover_auto_connection()
+                recovered = True
             fn = getattr(self, f"_op_{operation}")
             try:
                 if operation == "fetch_avatars":
-                    # Never delay a foreground action behind a long photo batch.
                     if manager.mode == "auto" and manager.needs_switch:
                         return None
                     return await asyncio.wait_for(fn(*args), timeout=12)
+                if operation == "refresh_unread_counts":
+                    return await _telegram_rpc(fn(*args), BACKGROUND_COUNTS_TIMEOUT)
                 return await fn(*args)
             except Exception as exc:
-                if manager.mode == "auto" and manager.authorized and operation in authenticated_ops and network_error(exc):
-                    # Never replay writes automatically. The next normal operation
-                    # will try a different proxy, then continue with the same session.
-                    manager.mark_failed()
-                raise
+                if not (auto and network_error(exc)):
+                    raise
+                manager.mark_failed()
+                # Only a read-only full snapshot is safe to repeat automatically.
+                # Retry it once on a different route, never replay a write.
+                if operation != "list_dialogs" or recovered:
+                    raise
+                await self._recover_auto_connection()
+                try:
+                    return await fn(*args)
+                except Exception as retry_exc:
+                    if network_error(retry_exc):
+                        manager.mark_failed()
+                    raise
 
-    async def _op_connect(self, api_id: int, api_hash: str):
+    async def _op_connect(self, api_id: int, api_hash: str, stop_event=None):
         # Keep the Telegram session and API keys in the existing DPAPI store.
         options = ConnectionStore().load()
         self._assert_not_cooled_down()
@@ -156,7 +194,8 @@ class TelegramWorker:
         self.smart_connect.bad.clear()
         self._connection_credentials = (api_id, api_hash)
         saved = self.secrets.load()
-        connected = await self.smart_connect.connect(options, api_id, api_hash, saved.get("session", ""))
+        connected = await self.smart_connect.connect(options, api_id, api_hash, saved.get("session", ""),
+                                                       stopped=stop_event.is_set if stop_event is not None else lambda: False)
         self.client = connected.client
         if connected.user is not None:
             new_session = self.client.session.save()
@@ -184,11 +223,14 @@ class TelegramWorker:
         self.events.put({"kind": "connection_status", "message": message})
 
     def _proxy_network_failed(self, exc: BaseException) -> bool:
+        # Stop the current write pass on any transport loss, including a manual
+        # proxy or direct connection. Only auto mode may choose a new route.
+        if not network_error(exc):
+            return False
         manager = getattr(self, "smart_connect", None)
-        if manager is not None and manager.mode == "auto" and manager.authorized and network_error(exc):
+        if manager is not None and manager.mode == "auto" and manager.authorized:
             manager.mark_failed()
-            return True
-        return False
+        return True
 
     def cancel_qr(self) -> None:
         """Stop QR confirmation without disconnecting the Telegram session."""
@@ -199,7 +241,7 @@ class TelegramWorker:
         from telethon.errors import SessionPasswordNeededError
         if not self.client:
             raise RuntimeError("Сначала подключитесь к Telegram API")
-        qr = await self.client.qr_login()
+        qr = await _telegram_rpc(self.client.qr_login())
         # Temporary login token: never print, save in logs or send to external servers.
         self.events.put({"kind": "qr_ready", "url": qr.url})
         try:
@@ -219,8 +261,8 @@ class TelegramWorker:
             raise RuntimeError("Сначала подключитесь к Telegram API")
         code = await asyncio.wait_for(self.client.send_code_request(phone), timeout=45)
         if not getattr(code, "phone_code_hash", None):
-            if await self.client.is_user_authorized():
-                me = await self.client.get_me()
+            if await _telegram_rpc(self.client.is_user_authorized()):
+                me = await _telegram_rpc(self.client.get_me())
                 self._persist_session()
                 return {"authorized": True, "name": display_name(me)}
             raise RuntimeError("Telegram не вернул данные для кода. Попробуйте вход по QR")
@@ -234,8 +276,8 @@ class TelegramWorker:
         if not re.fullmatch(r"\d{4,8}", code.strip()):
             raise ValueError("Код должен состоять из цифр")
         try:
-            me = await self.client.sign_in(phone=self.phone, code=code.strip(),
-                                           phone_code_hash=self.phone_code_hash)
+            me = await _telegram_rpc(self.client.sign_in(phone=self.phone, code=code.strip(),
+                                           phone_code_hash=self.phone_code_hash))
         except SessionPasswordNeededError:
             return {"need_password": True}
         self._persist_session()
@@ -244,7 +286,7 @@ class TelegramWorker:
     async def _op_sign_in_password(self, password: str):
         if not password:
             raise ValueError("Введите пароль двухэтапной аутентификации")
-        me = await self.client.sign_in(password=password)
+        me = await _telegram_rpc(self.client.sign_in(password=password))
         self._persist_session()
         return {"authorized": True, "name": display_name(me)}
 
@@ -253,12 +295,29 @@ class TelegramWorker:
         if hasattr(self, "smart_connect"):
             self.smart_connect.authorized = True
 
+    async def _fetch_dialogs(self, *, report=False):
+        iterate = getattr(self.client, "iter_dialogs", None)
+        if not callable(iterate):
+            return await _telegram_rpc(self.client.get_dialogs(limit=None))
+        raw = []
+        iterator = iterate(limit=None).__aiter__()
+        async with asyncio.timeout(DIALOGS_TOTAL_TIMEOUT):
+            while True:
+                try:
+                    dialog = await _telegram_rpc(anext(iterator))
+                except StopAsyncIteration:
+                    break
+                raw.append(dialog)
+                if report and len(raw) % 100 == 0:
+                    self._report_connection(f"Загружено диалогов: {len(raw)} / Chats loaded: {len(raw)}")
+        return raw
+
     async def _op_list_dialogs(self):
-        if not self.client or not await self.client.is_user_authorized():
+        if not self.client or not await _telegram_rpc(self.client.is_user_authorized()):
             raise RuntimeError("Необходима авторизация Telegram")
         self._assert_not_cooled_down()
         try:
-            raw = await self.client.get_dialogs(limit=None)
+            raw = await self._fetch_dialogs(report=True)
         except Exception as exc:
             if type(exc).__name__ == "FloodWaitError" and hasattr(exc, "seconds"):
                 raise TelegramCooldownError(self._register_flood(exc.seconds)) from None
@@ -274,7 +333,7 @@ class TelegramWorker:
         uses a cached entity, never resolves arbitrary user-supplied strings.
         """
         from telethon import functions
-        if not self.client or not await self.client.is_user_authorized():
+        if not self.client or not await _telegram_rpc(self.client.is_user_authorized()):
             raise RuntimeError("Необходима авторизация Telegram")
         self._assert_not_cooled_down()
         ident = str(ident)
@@ -290,14 +349,15 @@ class TelegramWorker:
         if kind == "bot":
             # Telegram bots are users; there is no channel-style "leave" action.
             # Block first to stop future messages; revoke=False never clears the other side.
-            await self.client(functions.contacts.BlockRequest(id=dialog.input_entity))
+            await _telegram_rpc(self.client(functions.contacts.BlockRequest(id=dialog.input_entity)))
             try:
-                await self.client.delete_dialog(dialog.entity, revoke=False)
+                await _telegram_rpc(self.client.delete_dialog(dialog.entity, revoke=False))
             except Exception as exc:
+                self._proxy_network_failed(exc)
                 return {"id": ident, "name": info["name"], "kind": kind,
                         "removed": False, "blocked": True, "error": safe_error(exc)}
         else:
-            await self.client.delete_dialog(dialog.entity, revoke=False)
+            await _telegram_rpc(self.client.delete_dialog(dialog.entity, revoke=False))
         self.dialogs.pop(ident, None)
         self.excluded_reasons.pop(ident, None)
         return {"id": ident, "name": info["name"], "kind": kind,
@@ -329,7 +389,7 @@ class TelegramWorker:
 
     async def _op_refresh_unread_counts(self, ids: list[str]) -> dict[str, dict]:
         """Read-only messages.getPeerDialogs, batched to avoid full-history polling."""
-        if not self.client or not await self.client.is_user_authorized():
+        if not self.client or not await _telegram_rpc(self.client.is_user_authorized()):
             raise RuntimeError("Необходима авторизация Telegram")
         self._assert_not_cooled_down()
         from telethon import functions, types, utils
@@ -340,7 +400,7 @@ class TelegramWorker:
                 known.append(types.InputDialogPeer(peer=dialog.input_entity))
         counts: dict[str, dict] = {}
         for start in range(0, len(known), 90):
-            response = await self.client(functions.messages.GetPeerDialogsRequest(peers=known[start:start + 90]))
+            response = await _telegram_rpc(self.client(functions.messages.GetPeerDialogsRequest(peers=known[start:start + 90])))
             for raw in response.dialogs:
                 peer = getattr(raw, "peer", None)
                 if peer is None or not hasattr(raw, "unread_count"):
@@ -368,9 +428,9 @@ class TelegramWorker:
         offset_date = offset_id = offset_topic = 0
         for page in range(max_pages):
             self._assert_not_cooled_down()
-            response = await self.client(functions.messages.GetForumTopicsRequest(
+            response = await _telegram_rpc(self.client(functions.messages.GetForumTopicsRequest(
                 peer=dialog.input_entity, offset_date=offset_date,
-                offset_id=offset_id, offset_topic=offset_topic, limit=100))
+                offset_id=offset_id, offset_topic=offset_topic, limit=100)))
             fetched = list(getattr(response, 'topics', ()) or ())
             unique = []
             for topic in fetched:
@@ -404,9 +464,9 @@ class TelegramWorker:
                 issues.append(f'{topic["name"]}: Telegram не предоставил ID последнего сообщения')
                 continue
             try:
-                ok = await self.client(functions.messages.ReadDiscussionRequest(
+                ok = await _telegram_rpc(self.client(functions.messages.ReadDiscussionRequest(
                     peer=dialog.input_entity, msg_id=topic['id'],
-                    read_max_id=topic['top_message']))
+                    read_max_id=topic['top_message'])))
                 if ok is False:
                     issues.append(f'{topic["name"]}: Telegram не подтвердил тему')
                 else:
@@ -431,14 +491,14 @@ class TelegramWorker:
         """
         from telethon import functions, types
         ident = str(ident)
-        if not self.client or not await self.client.is_user_authorized():
+        if not self.client or not await _telegram_rpc(self.client.is_user_authorized()):
             raise RuntimeError("Необходима авторизация Telegram")
         self._assert_not_cooled_down()
         d = self.dialogs.get(ident)
         if d is None:
             raise ValueError("Чат отсутствует в текущем списке. Обновите список.")
-        response = await self.client(functions.messages.GetPeerDialogsRequest(
-            peers=[types.InputDialogPeer(peer=d.input_entity)]))
+        response = await _telegram_rpc(self.client(functions.messages.GetPeerDialogsRequest(
+            peers=[types.InputDialogPeer(peer=d.input_entity)])))
         if not response.dialogs:
             raise ValueError("Telegram не вернул сведения о выбранном чате")
         remote = response.dialogs[0]
@@ -446,10 +506,11 @@ class TelegramWorker:
         account_id, username = None, None
         if callable(getattr(self.client, "get_me", None)):
             try:
-                me = await self.client.get_me()
+                me = await _telegram_rpc(self.client.get_me())
                 account_id = getattr(me, "id", None)
                 username = getattr(me, "username", None)
-            except Exception:
+            except Exception as exc:
+                self._proxy_network_failed(exc)
                 pass  # Diagnostics should remain useful without profile lookup.
         local_raw = getattr(d, "dialog", None)
         def integer(obj, key):
@@ -485,13 +546,13 @@ class TelegramWorker:
     async def _op_force_mark_one(self, ident: str):
         """Explicitly mark one chosen dialog read even when cached unread_count is zero."""
         ident = str(ident)
-        if not self.client or not await self.client.is_user_authorized():
+        if not self.client or not await _telegram_rpc(self.client.is_user_authorized()):
             raise RuntimeError("Необходима авторизация Telegram")
         self._assert_not_cooled_down()
         d = self.dialogs.get(ident)
         if d is None:
             raise ValueError("Чат не найден. Обновите список.")
-        acknowledged = await self.client.send_read_acknowledge(d.entity, max_id=0)
+        acknowledged = await _telegram_rpc(self.client.send_read_acknowledge(d.entity, max_id=0))
         if acknowledged is False:
             raise RuntimeError("Telegram не подтвердил отметку прочитанным")
         await asyncio.sleep(0.4)
@@ -532,7 +593,7 @@ class TelegramWorker:
         if self.client is None or not self.dialogs or self._cooldown_remaining():
             return
         if self._avatar_account_id is None:
-            me = await self.client.get_me()
+            me = await _telegram_rpc(self.client.get_me())
             if me is None or not getattr(me, "id", None):
                 return
             self._avatar_account_id = str(me.id)
@@ -581,7 +642,7 @@ class TelegramWorker:
         reached zero. Never hide partial failures or silently zero dialog counters.
         """
         from telethon.errors import FloodWaitError
-        if not self.client or not await self.client.is_user_authorized():
+        if not self.client or not await _telegram_rpc(self.client.is_user_authorized()):
             raise RuntimeError("Необходима авторизация Telegram")
         ids = list(dict.fromkeys(str(ident) for ident in ids))
         requested = len(ids)
@@ -600,7 +661,7 @@ class TelegramWorker:
         fresh_peer_mode = bool(self.dialogs) and callable(getattr(self.client, "__call__", None))
         if not fresh_peer_mode:
             try:
-                raw = await self.client.get_dialogs(limit=None)
+                raw = await self._fetch_dialogs()
             except FloodWaitError as exc:
                 wait = max(1, int(exc.seconds))
                 pause = self._register_flood(wait)
@@ -723,7 +784,7 @@ class TelegramWorker:
                         if parent_state is None:
                             raise RuntimeError('Telegram не вернул счётчик самой группы')
                         if parent_state.get('unread', 0) or parent_state.get('unread_mark', False):
-                            acknowledged = await self.client.send_read_acknowledge(dialog.entity, max_id=0)
+                            acknowledged = await _telegram_rpc(self.client.send_read_acknowledge(dialog.entity, max_id=0))
                             if acknowledged is False:
                                 raise RuntimeError('Telegram не подтвердил отметку прочитанным')
                             parent_after = await self._op_refresh_unread_counts([ident])
@@ -745,7 +806,7 @@ class TelegramWorker:
                     elif int(authoritative.get(ident, {}).get('unread', dialog.unread_count) or 0) > 0:
                         # The global/General unread count is separate. Preserve
                         # existing logic instead of wrongly claiming an empty forum.
-                        ack = await self.client.send_read_acknowledge(dialog.entity, max_id=0)
+                        ack = await _telegram_rpc(self.client.send_read_acknowledge(dialog.entity, max_id=0))
                         if ack is False:
                             raise RuntimeError('Telegram не подтвердил отметку прочитанным')
                         fresh = await self._op_refresh_unread_counts([ident])
@@ -782,7 +843,7 @@ class TelegramWorker:
             else:
                 before_unread = int(authoritative.get(ident, {}).get("unread", dialog.unread_count) or 0)
                 try:
-                    acknowledged = await self.client.send_read_acknowledge(dialog.entity, max_id=0)
+                    acknowledged = await _telegram_rpc(self.client.send_read_acknowledge(dialog.entity, max_id=0))
                     if acknowledged is False:
                         raise RuntimeError("Telegram не подтвердил отметку прочитанным")
                 except FloodWaitError as exc:
@@ -820,7 +881,7 @@ class TelegramWorker:
                 if callable(getattr(self.client, "__call__", None)):
                     fresh_verify = await self._op_refresh_unread_counts(peers_to_verify)
                 else:
-                    current = await self.client.get_dialogs(limit=None)
+                    current = await self._fetch_dialogs()
                     active, _, self.excluded_reasons = split_active_dialogs(current)
                     self.dialogs = {str(d.id): d for d in active}
                 for ident in peers_to_verify:
@@ -871,9 +932,9 @@ class TelegramWorker:
     async def _op_logout(self):
         if self.client:
             try:
-                await self.client.log_out()
+                await _telegram_rpc(self.client.log_out())
             finally:
-                await self.client.disconnect()
+                await disconnect_client(self.client)
         self.client = None
         self.dialogs = {}
         self.excluded_reasons = {}
@@ -887,7 +948,7 @@ class TelegramWorker:
 
     async def _op_shutdown(self):
         if self.client:
-            await self.client.disconnect()
+            await disconnect_client(self.client)
         self.client = None
         return {"ok": True}
 

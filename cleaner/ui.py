@@ -92,6 +92,8 @@ class CleanerUI:
         self.events = queue.Queue()
         self.worker = TelegramWorker(self.events, self.secret_store)
         self.dialogs: list[dict] = []
+        self._dialog_sync_state = "idle"
+        self._dialog_retry_at = None
         self.last_chat_results: dict[str, str] = {}
         self.last_topic_results: dict[str, dict[int, str]] = {}
         self.diagnostics_window = None
@@ -110,6 +112,7 @@ class CleanerUI:
         self.authorized = False
         self.busy = ""
         self._connection_retry_pending = False
+        self._connection_stop = None
         self.auto_deadline: float | None = None
         self.account_name = ""
         self.login_stage = 0
@@ -432,9 +435,11 @@ class CleanerUI:
             "Telegram: подключён" if self.authorized else "Telegram: не подключён",
             "Telegram: connected" if self.authorized else "Telegram: disconnected"))
         self.footer_last_var = tk.StringVar(master=self.root)
-        self._label(details, "", textvariable=self.footer_connection_var, size=9,
+        self.footer_connection_label = self._label(details, "", textvariable=self.footer_connection_var, size=9,
                     color=self.p["green"] if self.authorized else self.p["muted"],
-                    bg=self.p["surface"]).pack(side="left")
+                    bg=self.p["surface"])
+        self.footer_connection_label.pack(side="left")
+        self._update_dialog_sync_footer()
         self._label(details, "FlipZero  /  v" + APP_VERSION, size=9,
                     color=self.p["muted"], bg=self.p["surface"]).pack(side="right")
         self._label(details, "", textvariable=self.footer_last_var, size=9,
@@ -505,7 +510,8 @@ class CleanerUI:
                 self._next_unread_refresh = time.monotonic() + 2
 
     def _begin_unread_refresh(self):
-        if not self.authorized or self.busy or self._unread_refresh_busy:
+        if (not self.authorized or self.busy or self._unread_refresh_busy
+                or getattr(self, "_dialog_sync_state", "ready") != "ready"):
             return
         if time.monotonic() < getattr(self, "_telegram_cooldown_until", 0):
             self._next_unread_refresh = getattr(self, "_telegram_cooldown_until", 0) + 10
@@ -632,7 +638,9 @@ class CleanerUI:
                     size=9, color=self.p["muted"]).pack(anchor="w", pady=(10, 0))
         actions = tk.Frame(c, bg=self.p["surface"])
         actions.pack(anchor="w", pady=(16, 0))
-        self._btn(actions, self.t("Подключиться", "Connect"), self._connect, primary=True).pack(side="left")
+        self.connect_button = self._btn(actions, self.t("Подключиться", "Connect"), self._connect, primary=True)
+        self.connect_button.pack(side="left")
+        self._update_connect_button()
         self._btn(actions, "my.telegram.org", lambda: webbrowser.open("https://my.telegram.org/auth"), padx=14).pack(side="left", padx=10)
         self._btn(actions, self.t("Сбросить сессию", "Reset session"), self._reset_session, padx=14).pack(side="left")
 
@@ -1588,19 +1596,24 @@ class CleanerUI:
             return
         allowed = set(self._allowed())
         unread = sum(int(d["unread"]) for d in self.dialogs if d["id"] in allowed)
+        state = getattr(self, "_dialog_sync_state", "ready")
+        unknown = not self.dialogs and state in ("loading", "error")
+        placeholder = "…" if state == "loading" else "?"
+        selected_text = placeholder if unknown else human_number(len(allowed))
+        unread_text = placeholder if unknown else human_number(unread)
         if hasattr(self, "metric_vars"):
-            for var, value in zip(self.metric_vars, (human_number(len(allowed)), human_number(unread),
+            for var, value in zip(self.metric_vars, (selected_text, unread_text,
                                                    human_number(len(self.settings.protected)),
                                                    self.t("ВКЛ", "ON") if self.settings.auto_enabled else self.t("ВЫКЛ", "OFF"))):
                 var.set(value)
         if hasattr(self, "hero_metric_var"):
-            self.hero_metric_var.set(human_number(unread))
+            self.hero_metric_var.set(unread_text)
         if hasattr(self, "last_result_var"):
             self.last_result_var.set(self.last_result or self.t("Операций пока нет", "No activity yet"))
         if hasattr(self, "counter_var"):
-            self.counter_var.set(self.t("Выбрано: ", "Selected: ") + str(len(allowed)) +
-                                 self.t("  ·  Непрочитано: ", "  ·  Unread: ") + human_number(unread))
-        state = "normal" if self.authorized and not self.busy else "disabled"
+            self.counter_var.set(self.t("Выбрано: ", "Selected: ") + selected_text +
+                                 self.t("  ·  Непрочитано: ", "  ·  Unread: ") + unread_text)
+        state = "normal" if (self.authorized and not self.busy and state == "ready") else "disabled"
         for name in ("hero_button", "manual_button"):
             if hasattr(self, name) and getattr(self, name).winfo_exists():
                 getattr(self, name).configure(state=state)
@@ -1615,6 +1628,9 @@ class CleanerUI:
             messagebox.showinfo("FlipZero", self.t("Сначала подключите Telegram.", "Connect Telegram first."))
             return
         if self.busy:
+            return
+        if getattr(self, "_dialog_sync_state", "ready") != "ready":
+            self._refresh()
             return
         remaining = max(0, int(getattr(self, "_telegram_cooldown_until", 0) - time.monotonic() + 0.999))
         if remaining:
@@ -1736,6 +1752,8 @@ class CleanerUI:
             self.auto_status_var.set(self.t("Автоматизация выключена", "Automation disabled"))
         elif not self.authorized:
             self.auto_status_var.set(self.t("Ожидание подключения Telegram", "Waiting for connection"))
+        elif getattr(self, "_dialog_sync_state", "ready") != "ready":
+            self.auto_status_var.set(self.t("Ожидание списка Telegram", "Waiting for Telegram chat list"))
         elif self.auto_deadline is None:
             self.auto_status_var.set(self.t("Ожидание запуска", "Waiting for scheduled run"))
         else:
@@ -1995,12 +2013,28 @@ class CleanerUI:
         self._connect()
         return True
 
+    def _update_connect_button(self):
+        button = getattr(self, 'connect_button', None)
+        if button is not None and button.winfo_exists():
+            button.configure(text=self.t("Остановить", "Stop") if getattr(self, 'busy', '') == 'connect'
+                             else self.t("Подключиться", "Connect"))
+
+    def _stop_connection(self):
+        self._connection_retry_pending = False
+        stop = getattr(self, '_connection_stop', None)
+        if stop is not None:
+            stop.set()
+        self._set_status(self.t("Остановка подключения...", "Stopping connection..."))
+
     def _set_busy(self, operation):
         self.busy = operation
+        self._update_connect_button()
         self._update_counters()
 
     def _clear_busy(self):
         self.busy = ""
+        self._connection_stop = None
+        self._update_connect_button()
         self._update_counters()
 
     def _start(self, operation, *args):
@@ -2017,6 +2051,9 @@ class CleanerUI:
         return True
 
     def _connect(self):
+        if getattr(self, 'busy', '') == 'connect':
+            self._stop_connection()
+            return False
         if not ConnectionStore().configured():
             self._open_connection_settings()
             return
@@ -2036,8 +2073,14 @@ class CleanerUI:
             messagebox.showerror("FlipZero", self.t("Не удалось защитить ключи Windows DPAPI.",
                                                      "Failed to secure keys with Windows DPAPI."))
             return
-        if self._start("connect", int(api_id), api_hash):
+        # No new worker operation while the old one is active. The event is
+        # checked by the async selector, which awaits cancellation/cleanup.
+        stop = threading.Event()
+        if self._start("connect", int(api_id), api_hash, stop):
+            self._connection_stop = stop
             self._set_status(self.t("Подключение к Telegram...", "Connecting to Telegram..."))
+            return True
+        return False
 
     def _delivery_text(self, result):
         names = {
@@ -2140,7 +2183,31 @@ class CleanerUI:
         except Exception:
             messagebox.showerror("FlipZero", self.t("Ошибка сброса сессии", "Session reset failed"))
 
+    def _update_dialog_sync_footer(self):
+        state = getattr(self, "_dialog_sync_state", "ready")
+        if not self.authorized:
+            ru, en, color = "Telegram: не подключён", "Telegram: disconnected", "muted"
+        elif state == "loading":
+            ru, en, color = "Telegram: загрузка списка", "Telegram: loading chats", "muted"
+        elif state == "error":
+            ru, en, color = "Telegram: список не обновлён", "Telegram: chats not refreshed", "muted"
+        else:
+            ru, en, color = "Telegram: подключён", "Telegram: connected", "green"
+        var = getattr(self, "footer_connection_var", None)
+        if var is not None:
+            var.set(self.t(ru, en))
+        label = getattr(self, "footer_connection_label", None)
+        if label is not None and label.winfo_exists():
+            label.configure(fg=self.p[color])
+
+    def _set_dialog_sync_state(self, state):
+        self._dialog_sync_state = state
+        self._update_dialog_sync_footer()
+        self._update_counters()
+
     def _authorized(self, name):
+        self._dialog_sync_state = "loading"
+        self._dialog_retry_at = None
         self.authorized = True
         self.account_name = name
         self.page = "dashboard"
@@ -2152,6 +2219,8 @@ class CleanerUI:
 
     def _refresh(self):
         if self._start("list_dialogs"):
+            self._dialog_retry_at = None
+            self._set_dialog_sync_state("loading")
             self._set_status(self.t("Обновляем список каналов и чатов...", "Loading chats and channels..."))
 
     def _set_dialogs(self, dialogs):
@@ -2272,6 +2341,12 @@ class CleanerUI:
                         if panel is not None and panel.winfo_exists():
                             panel.show_error(event.get("error", ""))
                     self._clear_busy()
+                    if event.get("operation") == "list_dialogs":
+                        self._set_dialog_sync_state("error")
+                        if event.get("retryable"):
+                            self._dialog_retry_at = time.monotonic() + 60
+                        else:
+                            self._dialog_retry_at = None
                     if event.get("operation") == "inspect_dialog":
                         self._set_status(self.t("Сверка не завершена: ", "Check incomplete: ") + event["error"])
                         self._log(self.t("Сверка: ", "Inspection: ") + event["error"], mode="sync")
@@ -2281,7 +2356,7 @@ class CleanerUI:
                     if event["operation"] == "connect":
                         panel = getattr(self, "connection_dialog", None)
                         if panel is not None and not panel.closed and panel.window.winfo_exists():
-                            panel.status.set(event["error"])
+                            panel.connection_finished(error=event["error"])
                         else:
                             self._open_connection_settings()
                             panel = getattr(self, "connection_dialog", None)
@@ -2289,6 +2364,9 @@ class CleanerUI:
                                 panel.status.set(event["error"])
                     elif event["operation"] in ("request_code", "qr_login", "sign_in_code", "sign_in_password", "leave_dialog"):
                         messagebox.showerror("FlipZero", event["error"])
+                    if event["operation"] == "list_dialogs" and self._dialog_retry_at is not None:
+                        self._set_status(self.t("Нет ответа Telegram. Повтор через 60 сек. / ",
+                                                "Telegram unavailable. Retry in 60 sec. / ") + event["error"])
                     if event["operation"] == "mark_read" and self.settings.auto_enabled:
                         self._schedule_next()
                     if event["operation"] in ("sign_in_code", "sign_in_password"):
@@ -2300,7 +2378,12 @@ class CleanerUI:
                     self._on_done(event["operation"], event["result"])
         except queue.Empty:
             pass
+        retry_at = getattr(self, "_dialog_retry_at", None)
+        if (retry_at is not None and self.authorized and not self.busy
+                and not getattr(self, "_update_downloading", False) and time.monotonic() >= retry_at):
+            self._refresh()
         if (self.settings.auto_enabled and self.authorized and not self.busy
+                and getattr(self, "_dialog_sync_state", "ready") == "ready"
                 and not getattr(self, "_update_downloading", False) and self.auto_deadline is not None):
             if time.monotonic() >= self.auto_deadline:
                 if time.monotonic() < getattr(self, "_telegram_cooldown_until", 0):
@@ -2328,6 +2411,9 @@ class CleanerUI:
                 panel.result(result=result)
             self._set_status(self.t("Проверка Telegram завершена: ", "Telegram check completed: ") + result["label"])
         elif op == "connect":
+            panel = getattr(self, 'connection_dialog', None)
+            if panel is not None and not panel.closed:
+                panel.connection_finished()
             if result["authorized"]:
                 self._authorized(result["name"])
             else:
@@ -2372,7 +2458,10 @@ class CleanerUI:
             # Full server snapshot, not locally cached dialogs.
             dialogs = result["dialogs"] if isinstance(result, dict) else result
             excluded = result.get("excluded", {}) if isinstance(result, dict) else {}
+            self._dialog_retry_at = None
+            self._dialog_sync_state = "ready"
             self._set_dialogs(dialogs)
+            self._update_dialog_sync_footer()
             excluded_count = sum(excluded.values())
             hidden_count = sum(str(d["id"]) in self.settings.hidden for d in dialogs)
             visible_count = len(dialogs) - hidden_count
@@ -2580,6 +2669,8 @@ class CleanerUI:
         elif op == "logout":
             self._telegram_cooldown_until = 0.0
             self.authorized = False
+            self._dialog_retry_at = None
+            self._dialog_sync_state = "idle"
             self.dialogs = []
             self.avatar_paths.clear()
             self.avatar_requested.clear()
@@ -2692,6 +2783,9 @@ class CleanerUI:
                 "Marking chats is still in progress. Closing may interrupt it. Exit?")):
             return
         self._closed = True
+        stop = getattr(self, '_connection_stop', None)
+        if stop is not None:
+            stop.set()
         self.worker.cancel_qr()
         self._close_qr_dialog()
         self.worker.shutdown()

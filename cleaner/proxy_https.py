@@ -10,6 +10,7 @@ import ipaddress
 import socket
 import ssl
 import time
+from .version import APP_VERSION
 
 
 def public_address(ip):
@@ -47,7 +48,7 @@ def request(host, ip, method, path, body=None, headers=None, *, timeout=10, limi
     conn = PinnedHTTPS(host, ip, timeout)
     try:
         conn.request(method, path, body=body, headers={
-            'User-Agent': 'FlipZero/1.7.2', 'Accept-Encoding': 'identity',
+            'User-Agent': f'FlipZero/{APP_VERSION}', 'Accept-Encoding': 'identity',
             'Connection': 'close', **(headers or {})})
         response = conn.getresponse()
         if response.status in (301,302,303,307,308):

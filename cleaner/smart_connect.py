@@ -36,7 +36,11 @@ DEFAULT_SOURCES = (
     "https://raw.githubusercontent.com/SoliSpirit/mtproto/master/verified.txt",
     "https://raw.githubusercontent.com/kort0881/telegram-proxy-collector/main/proxy_ru.txt",
 )
-MAX_ATTEMPTS = 8
+AUTO_PARALLELISM = 6
+# Bound imported/downloaded candidates, not an arbitrary eight-attempt search.
+PROBE_TIMEOUT = 15
+WEB_PROBE_TIMEOUT = 28
+RECONNECT_SEARCH_TIMEOUT = 90
 CACHE_TTL = 6 * 3600
 BAD_TTL = 180
 RECONNECT_COOLDOWN = 45
@@ -557,23 +561,19 @@ class SmartConnector:
         self.retry_after = 0.0
         self.label = ""
 
-    async def _refresh_cache(self, cache: ProxyCache, sources=DEFAULT_SOURCES) -> bool:
-        self.report("Обновление списка MTProto / Refreshing MTProto list")
-        async def fetch(path):
-            try:
-                return await asyncio.wait_for(asyncio.to_thread(self.fetcher, path), 15)
-            except (OSError, TimeoutError, ValueError):
-                return []
-        lists = await asyncio.gather(*(fetch(p) for p in sources))
-        # Interleave two modes so a long DD list cannot starve the classic candidates.
+    async def _download_candidates(self, sources):
+        """Fetch independently of live probes; never mutate the cache from a background task."""
         from itertools import zip_longest
-        merged = list(dict.fromkeys(x for pair in zip_longest(*lists) for x in pair if x is not None))
-        if not merged:
-            self.report("Список недоступен, сохранён кеш / Feed unavailable, keeping cache")
-            return False
-        cache.endpoints = list(dict.fromkeys(merged + cache.endpoints))[:MAX_CACHE]
-        cache.updated = time.time()
-        return True
+        limit = asyncio.Semaphore(4)
+        async def fetch(url):
+            async with limit:
+                try:
+                    return await asyncio.wait_for(asyncio.to_thread(self.fetcher, url), 15)
+                except (OSError, TimeoutError, ValueError):
+                    return []
+        lists = await asyncio.gather(*(fetch(url) for url in sources))
+        return list(dict.fromkeys(p for group in zip_longest(*lists)
+                                  for p in group if p is not None))
 
     async def scan(self, options, api_id, api_hash, *, stopped=lambda: False, row=lambda item: None,
                    pasted=()):
@@ -638,93 +638,38 @@ class SmartConnector:
 
     async def connect(self, options: ConnectOptions, api_id: int, api_hash: str, session: str,
                       *, probe: bool = False, refresh: bool = False,
-                      require_authorized: bool = False) -> Connected:
+                      require_authorized: bool = False, stopped=lambda: False) -> Connected:
+        """Race temporary clients, then use the saved session on ONE route only.
+
+        A probe must receive a Telegram RPC response. Cancellation owns all
+        unfinished probes and closes any clients that won a completion race.
+        Manual connection remains serial and never falls back to public proxies.
+        """
         options = options.validate()
+        if stopped():
+            raise SmartConnectionError("Подключение остановлено / Connection stopped")
         if not probe:
             self.options, self.mode = options, options.mode
-        cache = self.cache_store.load() if options.mode == "auto" else ProxyCache()
-        attempts = 0
-        attempted: set[Endpoint | None] = set()
-        resolved: set[Endpoint] = set()
-        self.bad = {p: until for p, until in self.bad.items() if until > time.monotonic()}
-
-        async def attempt(endpoint: Endpoint | None) -> Connected | None:
-            nonlocal attempts
-            if endpoint in attempted or (endpoint is not None and endpoint in self.bad and not probe):
-                return None
-            if attempts >= MAX_ATTEMPTS:
-                return None
-            attempted.add(endpoint)
-            attempts += 1
-            self.report(f"Проверка Telegram / Checking Telegram · {attempts}/{MAX_ATTEMPTS if options.mode == 'auto' else 1}")
-            start = time.monotonic()
-            try:
-                actual = endpoint
-                if endpoint is not None and options.mode == "auto":
-                    actual = await self.resolver(endpoint)
-                    if actual in resolved:
-                        return None
-                    resolved.add(actual)
-                client, user = await self.opener(actual, api_id, api_hash, session, probe=probe)
-                if require_authorized and user is None:
-                    await disconnect_client(client)
-                    raise SmartConnectionError("Сессия Telegram требует повторного входа / Sign in again")
-            except Exception as exc:
-                if options.mode == "auto" and (network_error(exc) or isinstance(exc, ProxyConfigError)):
-                    if endpoint is not None and not probe:
-                        self.bad[endpoint] = time.monotonic() + BAD_TTL
-                    return None
-                if network_error(exc):
-                    raise SmartConnectionError("Не удалось подключиться к Telegram выбранным способом / Connection failed") from None
-                raise
-            label = actual.label() if actual else "Прямое подключение / Direct (VPN)"
-            return Connected(client, user, label, int((time.monotonic() - start) * 1000), endpoint, attempts)
-
-        result = None
-        if options.mode != "auto":
-            endpoint = parse_proxy(options.link) if options.mode != "direct" else None
-            result = await attempt(endpoint)
-        else:
-            # Last working route and local candidates precede network list downloads.
-            # Bootstrap is only invoked inside the consent-validated auto branch.
-            if cache.last and not refresh:
-                result = await attempt(cache.last)
-            had_cache = bool(cache.endpoints)
-            local = cache.endpoints or self.bootstrap()
-            if not cache.endpoints and local:
-                self.report("Встроенный список MTProto (без скачивания) / Offline MTProto candidates")
-            # Recent cache/import first, including stale data if online sources fail.
-            for endpoint in local:
-                if result or attempts >= MAX_ATTEMPTS // 2:
-                    break
-                result = await attempt(endpoint)
-            if result is None and attempts < MAX_ATTEMPTS:
-                refreshed = await self._refresh_cache(cache, options.sources)
-                if refreshed and not probe:
-                    self.cache_store.save(cache)
-                # When a cached list is stale and the network feed is unreachable,
-                # reserve some of the remaining attempts for the built-in list.
-                if had_cache and not refreshed:
-                    from itertools import zip_longest
-                    remaining = [p for p in local if p not in attempted]
-                    candidates = [p for pair in zip_longest(self.bootstrap(), remaining)
-                                  for p in pair if p is not None]
-                else:
-                    candidates = cache.endpoints + local
-                candidates = list(dict.fromkeys(candidates))
-                for endpoint in candidates:
-                    if attempts >= MAX_ATTEMPTS:
-                        break
-                    result = await attempt(endpoint)
-                    if result:
-                        break
-            if result and not probe:
-                if not cache.endpoints:
-                    cache.endpoints = list(local)[:MAX_CACHE]
-                cache.last = result.endpoint
-                self.cache_store.save(cache)
-        if result is None:
-            raise SmartConnectionError(f"Рабочий MTProto не найден (проверено: {attempts}). Повторите подбор или импортируйте другой список. / No working proxy found")
+        task = asyncio.create_task(self._select_connection(options, api_id, api_hash, session,
+                                     probe=probe, refresh=refresh, require_authorized=require_authorized))
+        deadline = time.monotonic() + RECONNECT_SEARCH_TIMEOUT if require_authorized and options.mode == 'auto' else None
+        try:
+            while not task.done():
+                if stopped():
+                    raise SmartConnectionError("Подключение остановлено / Connection stopped")
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise SmartConnectionError("Автопереподключение не удалось за 90 с. Запустите поиск вручную / Reconnect timed out")
+                await asyncio.wait({task}, timeout=.1)
+            if stopped():
+                raise SmartConnectionError("Подключение остановлено / Connection stopped")
+            result = task.result()
+        except BaseException:
+            if not task.done():
+                task.cancel()
+            outcome = (await asyncio.gather(task, return_exceptions=True))[0]
+            if isinstance(outcome, Connected):
+                await disconnect_client(outcome.client)
+            raise
         if not probe:
             self.active, self.label = result.endpoint, result.label
             self.authorized = result.user is not None
@@ -732,3 +677,218 @@ class SmartConnector:
             self.retry_after = 0.0
         self.report(f"Telegram OK · {result.label} · {result.milliseconds} ms")
         return result
+
+    async def _select_connection(self, options, api_id, api_hash, session, *, probe, refresh, require_authorized):
+        automatic = options.mode == 'auto'
+        cache = self.cache_store.load() if automatic else ProxyCache()
+        self.bad = {p: until for p, until in self.bad.items() if until > time.monotonic()}
+        checked = set()
+        candidates = []
+        selected = None
+        total = 0
+        download = None
+        refreshed = False
+
+        def progress(active=0):
+            self.report(f"Прокси: проверено {len(checked)} из {total}, одновременно {active} / "
+                        f"Proxies: checked {len(checked)} of {total}, active {active}")
+
+        async def dial(endpoint, *, temporary, pinned=None):
+            start = time.monotonic()
+            client = None
+            try:
+                actual = pinned if pinned is not None else endpoint
+                if actual is not None and automatic and pinned is None:
+                    async with asyncio.timeout(5):
+                        actual = await self.resolver(endpoint)
+                timeout = (WEB_PROBE_TIMEOUT if actual and actual.kind == 'web' else PROBE_TIMEOUT) if temporary else (
+                    35 if actual is None else 32 if actual.kind == 'web' else 20)
+                async with asyncio.timeout(timeout):
+                    client, user = await self.opener(actual, api_id, api_hash,
+                                                      '' if temporary else session, probe=temporary)
+                if not temporary and require_authorized and user is None:
+                    old, client = client, None
+                    await disconnect_client(old)
+                    raise SmartConnectionError("Сессия Telegram требует повторного входа / Sign in again")
+                label = actual.label() if actual else "Прямое подключение / Direct (VPN)"
+                result = Connected(client, user, label, int((time.monotonic()-start)*1000), endpoint)
+                client = None  # Ownership transfers to the selection loop.
+                return result, actual
+            except Exception as exc:
+                if automatic and (network_error(exc) or isinstance(exc, ProxyConfigError)):
+                    if endpoint is not None and not probe:
+                        self.bad[endpoint] = time.monotonic() + BAD_TTL
+                    return None
+                if network_error(exc):
+                    raise SmartConnectionError("Не удалось подключиться к Telegram выбранным способом / Connection failed") from None
+                raise
+            finally:
+                if client is not None:
+                    await disconnect_client(client)
+
+        async def race(batch):
+            """Return the earliest successful probe(s), cancelling unfinished peers.
+
+            A real session is never used here. If its later handoff fails, only
+            completed failures are skipped; cancelled candidates remain eligible.
+            """
+            tasks = {asyncio.create_task(dial(p, temporary=True)): p for p in batch}
+            pending = set(tasks)
+            winners = []
+            keep = None
+            try:
+                progress(len(pending))
+                while pending:
+                    done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                    # Observe all completed errors before accepting a success,
+                    # including Telegram rate limits and invalid API credentials.
+                    for job, endpoint in tasks.items():
+                        if job not in done:
+                            continue
+                        value = job.result()
+                        checked.add(endpoint)
+                        if value is not None:
+                            winners.append(value)
+                    progress(len(pending))
+                    if winners:
+                        if probe:
+                            keep = winners[0][0].client
+                        break
+                return winners
+            finally:
+                async def cleanup():
+                    for job in tasks:
+                        if not job.done():
+                            job.cancel()
+                    values = await asyncio.gather(*tasks, return_exceptions=True)
+                    cleanup_error = None
+                    for value in values:
+                        if isinstance(value, tuple) and value[0].client is not keep:
+                            try:
+                                await disconnect_client(value[0].client)
+                            except Exception as exc:
+                                cleanup_error = cleanup_error or exc
+                        elif isinstance(value, Exception) and not network_error(value):
+                            cleanup_error = cleanup_error or value
+                    if cleanup_error:
+                        if keep is not None:
+                            await disconnect_client(keep)
+                        raise cleanup_error
+                cleanup_task = asyncio.create_task(cleanup())
+                try:
+                    await asyncio.shield(cleanup_task)
+                except asyncio.CancelledError:
+                    # Even when Stop is clicked during loser cleanup, finish
+                    # closing all probes before the operation reports completion.
+                    try:
+                        await cleanup_task
+                    finally:
+                        if keep is not None:
+                            await disconnect_client(keep)
+                    raise
+
+        def available():
+            return [p for p in candidates if p not in checked and (probe or p not in self.bad)]
+
+        def remember(result):
+            nonlocal selected
+            selected = result
+            result.attempts = max(1, len(checked))
+            if not probe and automatic:
+                cache.endpoints = list(dict.fromkeys([result.endpoint] + candidates))[:MAX_CACHE]
+                cache.last = result.endpoint
+                if refreshed or not cache.updated:
+                    cache.updated = time.time()
+                self.cache_store.save(cache)
+            return result
+
+        async def absorb_sources():
+            nonlocal download, refreshed, candidates, total
+            incoming = await download
+            download = None
+            if incoming:
+                # Preserve local/imported candidates and alternate sources rather
+                # than letting a single large source consume the entire budget.
+                from itertools import zip_longest
+                refreshed = True
+                merged = [p for group in zip_longest(incoming, candidates) for p in group if p is not None]
+                # Preserve the order of completed routes and prioritize fresh
+                # eligible candidates without losing the completed count.
+                completed = [p for p in candidates if p in checked]
+                candidates = [p for p in dict.fromkeys(completed + merged)
+                              if p in checked or probe or p not in self.bad][:MAX_CACHE]
+                total = len(candidates)
+            else:
+                self.report("Онлайн-списки недоступны, продолжаем локальный поиск / Online lists unavailable")
+
+        if not automatic:
+            endpoint = parse_proxy(options.link) if options.mode != 'direct' else None
+            self.report("Подключение к Telegram / Connecting to Telegram")
+            result, _ = await dial(endpoint, temporary=probe)
+            return result
+
+        # First use the last authenticated working route (if any), without a
+        # throwaway probe. This is safe because the worker disconnected its old client.
+        # Never silently open a direct connection when auto mode is selected.
+        from itertools import zip_longest
+        seeds = list(self.bootstrap())
+        local = list(cache.endpoints)
+        first = local[:AUTO_PARALLELISM] if local else seeds[:AUTO_PARALLELISM]
+        if local:
+            rest = [p for group in zip_longest(seeds, local[AUTO_PARALLELISM:]) for p in group if p is not None]
+        else:
+            rest = seeds[AUTO_PARALLELISM:]
+        candidates = list(dict.fromkeys(([cache.last] if cache.last and not refresh else []) + first + rest))[:MAX_CACHE]
+        if not probe:
+            candidates = [p for p in candidates if p not in self.bad]
+        total = len(candidates)
+        try:
+            if cache.last and not refresh and (probe or cache.last not in self.bad):
+                self.report("Последний рабочий прокси / Last working proxy")
+                value = await dial(cache.last, temporary=probe)
+                checked.add(cache.last)
+                if value:
+                    return remember(value[0])
+            first_wave = True
+            while True:
+                if download is not None and download.done():
+                    await absorb_sources()
+                batch = available()[:AUTO_PARALLELISM]
+                if not batch:
+                    if first_wave:
+                        first_wave = False
+                        if options.sources:
+                            self.report("Загрузка источников прокси / Loading proxy lists")
+                            download = asyncio.create_task(self._download_candidates(options.sources))
+                    if download is not None:
+                        await absorb_sources()
+                        continue
+                    break
+                winners = await race(batch)
+                if winners:
+                    if probe:
+                        return remember(winners[0][0])
+                    for found, pinned in winners:
+                        self.report(f"Прокси найден: {found.endpoint.label()} / Proxy found. Connecting")
+                        # All parallel temporary clients are closed. Only now is
+                        # the real session used, serially, on the pinned endpoint.
+                        value = await dial(found.endpoint, temporary=False, pinned=pinned)
+                        if value:
+                            return remember(value[0])
+                if first_wave:
+                    first_wave = False
+                    if options.sources:
+                        download = asyncio.create_task(self._download_candidates(options.sources))
+            if refreshed and not probe:
+                cache.endpoints, cache.updated = candidates, time.time()
+                self.cache_store.save(cache)
+            raise SmartConnectionError(f"Рабочий прокси не найден (проверено: {len(checked)} из {total}) / No working proxy found")
+        finally:
+            if download is not None:
+                download.cancel()
+                try:
+                    await asyncio.gather(download, return_exceptions=True)
+                except BaseException:
+                    if selected is not None:
+                        await disconnect_client(selected.client)
+                    raise

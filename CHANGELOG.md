@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.7.4 (2026-12-02) - Connection recovery
+
+- Includes the Smart Connect improvements in 1.7.3: six concurrent proxy probes, first successful Telegram route selected immediately, no eight-attempt limit, and one main connect/stop action.
+- Bound stalled Telegram RPCs to 20 seconds, including the first dialog snapshot; paginated loading has a 120-second total budget and progress reporting.
+- Recover automatically from a stalled proxy and retry the read-only dialog snapshot once. Never replay write operations.
+- Keep last known counters and selection settings on failure; display loading/unknown rather than a false zero at first startup.
+- Retry a transient automatic-proxy snapshot failure after a pause; avoid starting long searches from background counter refreshes.
+
+## 1.7.3 (2026-12-02) - Smart Connect
+
+- Automatic connection checks up to six proxy candidates concurrently, uses the first Telegram-confirmed route, and stops other probes before authenticating.
+- Removed the eight-attempt cap. Actual checked/available counts are shown; the list remains bounded to 2,000 unique candidates.
+- One main connect/stop action. Editable HTTPS sources, TXT import and optional full-list diagnostics remain in advanced settings.
+- Existing sessions, consent, proxy settings, all supported transports and offline dependencies are preserved.
+- Automatic background reconnect has a 90-second search budget; the explicit connection action can continue through the candidate list until stopped.
+
 ## 1.7.2 (2026-11-30)
 
 - Proxy Manager: direct/VPN, SOCKS5, MTProto classic/dd, Fake TLS (ee) and WEB proxy connection modes.

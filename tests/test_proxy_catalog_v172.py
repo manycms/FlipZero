@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from cleaner.smart_connect import (parse_proxy, parse_feed, normalize_sources, DEFAULT_SOURCES,
     ConnectOptions, ConnectionStore, SmartConnector, ProxyCache, CacheStore, ProxyConfigError,
-    resolve_public, bootstrap_candidates, MAX_ATTEMPTS)
+    resolve_public, bootstrap_candidates, AUTO_PARALLELISM)
 from cleaner.proxy_tls import make_hello, handshake, FakeTLSStream, CCS, read_record
 from cleaner.proxy_web import capability, frame, frames, WebStream, WebSocket
 from tests.test_smart_connect import FakeCache, FakeClient, P1, P2, SECRET, DD, resolved
@@ -64,7 +64,7 @@ def test_web_resolution_preserves_hostname_and_pins_ip(monkeypatch):
 
 
 def test_scan_checks_every_unique_candidate_beyond_fast_limit():
-    endpoints=[replace(P1,port=10000+i) for i in range(MAX_ATTEMPTS+3)]
+    endpoints=[replace(P1,port=10000+i) for i in range(AUTO_PARALLELISM+3)]
     checked=[];clients=[];rows=[];sources=[]
     async def opener(p,api_id,api_hash,session,*,probe):
         assert probe and session=='' and p is not None

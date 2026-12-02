@@ -12,7 +12,7 @@ from unittest.mock import Mock
 import pytest
 from cleaner.smart_connect import (
     CacheStore, ConnectionStore, ConnectOptions, ProxyCache, ProxyConfigError,
-    SmartConnector, SmartConnectionError, bootstrap_candidates, MAX_ATTEMPTS,
+    SmartConnector, SmartConnectionError, bootstrap_candidates, AUTO_PARALLELISM,
 )
 from cleaner.ui import CleanerUI, PALETTES
 from cleaner.smart_connect_ui import ConnectionDialog
@@ -41,17 +41,17 @@ def test_empty_cache_bootstraps_without_any_https_feed_or_direct_connection():
                            bootstrap=lambda:[P1,P2],
                            fetcher=lambda *_:pytest.fail('No HTTPS request is needed'))
     result=run(manager.connect(AUTO,123,SECRET,'saved-session'))
-    assert calls==[(P1,'saved-session')]
+    assert calls==[(P1,''),(P2,''),(P1,'saved-session')]
     assert result.endpoint==P1 and cache.value.last==P1
     assert cache.value.endpoints==[P1,P2]
 
 
 def test_unreachable_feeds_do_not_prevent_later_local_candidate():
-    candidates=[replace(P1,port=10000+n) for n in range(6)]
+    candidates=[replace(P1,port=10000+n) for n in range(AUTO_PARALLELISM+5)]
     called=[]; fetched=[]
     async def open_(p,*args,**kwargs):
         called.append(p)
-        if p!=candidates[4]:
+        if p!=candidates[-1]:
             raise TimeoutError()
         return FakeClient(), SimpleNamespace(first_name='Test')
     def fetch(path):
@@ -59,8 +59,8 @@ def test_unreachable_feeds_do_not_prevent_later_local_candidate():
         raise OSError('HTTPS unavailable')
     manager=SmartConnector(FakeCache(),opener=open_,resolver=resolved,fetcher=fetch,
                            bootstrap=lambda:candidates)
-    assert run(manager.connect(AUTO,123,SECRET,'session')).endpoint==candidates[4]
-    assert called==candidates[:5] and None not in called
+    assert run(manager.connect(AUTO,123,SECRET,'session')).endpoint==candidates[-1]
+    assert called==candidates+[candidates[-1]] and None not in called
     assert len(fetched)==3
 
 
@@ -81,7 +81,7 @@ def test_offline_failures_are_bounded_and_do_not_try_direct():
     manager=SmartConnector(FakeCache(),opener=open_,resolver=resolved,fetcher=lambda *_:[],bootstrap=lambda:candidates)
     with pytest.raises(SmartConnectionError,match='No working proxy found'):
         run(manager.connect(AUTO,123,SECRET,''))
-    assert seen==candidates[:MAX_ATTEMPTS]
+    assert seen==candidates
     assert None not in seen
 
 
@@ -131,16 +131,19 @@ def test_settings_open_and_save_while_direct_connection_is_busy(tmp_path,monkeyp
         app.root=root;app.p=PALETTES['light'];app.t=lambda ru,en:ru;app.busy='connect'
         app.worker=SimpleNamespace(smart_connect=SimpleNamespace(label=''))
         app.api_id_var=tk.StringVar(root,value='123');app.api_hash_var=tk.StringVar(root,value=SECRET)
-        app._start=Mock();app._connect=Mock();app._set_status=Mock();app._clear_busy=Mock()
+        import threading
+        app._connection_stop=threading.Event()
+        app._start=Mock();app._connect=Mock(return_value=True);app._set_status=Mock();app._clear_busy=Mock()
         app._open_connection_settings()
         dialog=app.connection_dialog
         dialog.mode.set('mtproto');dialog.link.set(P1.link());dialog.save()
-        assert dialog.closed and app._connection_retry_pending
+        assert not dialog.closed and dialog.connecting and app._connection_retry_pending and app._connection_stop.is_set()
         app._connect.assert_not_called()
         assert store.load().link==P1.link()
         assert app._retry_saved_connection()
         app._clear_busy.assert_called_once();app._connect.assert_called_once()
         assert not app._retry_saved_connection()
+        dialog.connection_finished();assert dialog.closed
     finally: root.destroy()
 
 
@@ -179,4 +182,4 @@ def test_stale_nonempty_cache_can_use_bundled_candidate_when_feeds_are_down():
     manager=SmartConnector(FakeCache(ProxyCache(1,cached)),opener=open_,resolver=resolved,
                            fetcher=lambda *_:[],bootstrap=lambda:[P2])
     result=run(manager.connect(AUTO,123,SECRET,'session'))
-    assert result.endpoint==P2 and seen==cached[:4]+[P2]
+    assert result.endpoint==P2 and seen[:AUTO_PARALLELISM]==cached[:AUTO_PARALLELISM] and seen[-1]==P2
