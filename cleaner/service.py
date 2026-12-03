@@ -22,6 +22,9 @@ from .forum_topics import is_forum, topic_summary, page_offset, overview
 RPC_TIMEOUT = 20
 DIALOGS_TOTAL_TIMEOUT = 120
 BACKGROUND_COUNTS_TIMEOUT = 25
+TRAY_HEALTH_TIMEOUT = 10
+_AUTH_OPERATIONS = {"connect", "request_code", "qr_login", "sign_in_code", "sign_in_password"}
+_ACTIVE_OPERATIONS = {"list_dialogs", "mark_read", "force_mark_one", "inspect_dialog", "leave_dialog", "refresh_unread_counts"}
 
 
 async def _telegram_rpc(awaitable, timeout=None):
@@ -33,6 +36,10 @@ class TelegramCooldownError(RuntimeError):
     def __init__(self, seconds: int):
         self.seconds = int(seconds)
         super().__init__(f"Telegram API cooldown: {seconds} seconds")
+
+
+class TelegramAuthorizationRequired(RuntimeError):
+    pass
 
 
 class TelegramWorker:
@@ -53,6 +60,10 @@ class TelegramWorker:
         self._connection_lock = asyncio.Lock()
         self.smart_connect = SmartConnector(report=self._report_connection)
         self._connection_credentials = None
+        self._connection_state = ('disconnected', '')
+        self._tray_snapshot_ready = False
+        self._tray_health_task = None
+        self._tray_health_pending = False
         self.thread.start()
         if not self.ready.wait(timeout=5):
             raise RuntimeError("Не удалось запустить сетевой поток")
@@ -64,7 +75,11 @@ class TelegramWorker:
         """Observe a global Telegram cooldown; never repeatedly probe while limited."""
         pause = max(900, max(1, int(seconds)) + 60)
         self._cooldown_until = max(getattr(self, "_cooldown_until", 0.0), time.monotonic() + pause)
-        return self._cooldown_remaining()
+        remaining = self._cooldown_remaining()
+        events = getattr(self, 'events', None)
+        if events is not None:
+            events.put({'kind': 'connection_cooldown', 'seconds': remaining})
+        return remaining
 
     def _assert_not_cooled_down(self) -> None:
         remaining = self._cooldown_remaining()
@@ -107,6 +122,66 @@ class TelegramWorker:
                                  "error": safe_error(exc), "retryable": retryable})
         fut.add_done_callback(on_done)
 
+    def _set_connection_state(self, state, detail=''):
+        """Structured, secret-free events; never call Tk or parse display text."""
+        value = (state, detail)
+        if getattr(self, '_connection_state', None) == value:
+            return
+        self._connection_state = value
+        events = getattr(self, 'events', None)
+        if events is not None:
+            events.put({'kind': 'connection_state', 'state': state, 'detail': detail})
+
+    def request_connection_health(self):
+        """One low-priority, read-only heartbeat even when the window is hidden."""
+        if not self.loop.is_running() or getattr(self, '_tray_health_pending', False):
+            return
+        self._tray_health_pending = True
+        probe = self._probe_tray_health()
+        try:
+            future = asyncio.run_coroutine_threadsafe(probe, self.loop)
+        except RuntimeError:
+            probe.close()
+            self._tray_health_pending = False
+            return
+        def completed(fut):
+            self._tray_health_pending = False
+            try:
+                fut.result()
+            except (asyncio.CancelledError, FutureCancelledError):
+                pass
+            except Exception:
+                # An internal failure must not silently imply a healthy connection.
+                self._set_connection_state('error', 'check_failed')
+        future.add_done_callback(completed)
+
+    async def _probe_tray_health(self):
+        # Do not queue behind a write, search, or snapshot. A new foreground
+        # operation cancels this short, read-only probe before taking the lock.
+        manager = self.smart_connect
+        if self._connection_lock.locked() or not manager.authorized or self._cooldown_remaining():
+            return
+        async with self._connection_lock:
+            self._tray_health_task = asyncio.current_task()
+            try:
+                if self.client is None or (manager.mode == 'auto' and manager.needs_switch):
+                    self._set_connection_state('error', 'reconnect_required')
+                    return
+                user = await _telegram_rpc(self.client.get_me(), TRAY_HEALTH_TIMEOUT)
+                if user is None:
+                    self._set_connection_state('error', 'auth_lost')
+                elif getattr(self, '_tray_snapshot_ready', False):
+                    self._set_connection_state('connected')
+            except Exception as exc:
+                if type(exc).__name__ == 'FloodWaitError' and hasattr(exc, 'seconds'):
+                    self._register_flood(exc.seconds)
+                elif network_error(exc):
+                    self._proxy_network_failed(exc)
+                else:
+                    self._set_connection_state('error', 'check_failed')
+            finally:
+                self._tray_health_task = None
+
     async def _recover_auto_connection(self):
         """Keep the old auth key, close its transport, then select ONE new route."""
         manager = self.smart_connect
@@ -115,6 +190,7 @@ class TelegramWorker:
         self._assert_not_cooled_down()
         if not manager.needs_switch:
             manager.mark_failed()
+        self._set_connection_state('connecting', 'reconnecting')
         try:
             if getattr(self, "events", None) is not None:
                 self._report_connection("Прокси не отвечает. Ищем другой / Proxy stalled. Reconnecting")
@@ -133,48 +209,121 @@ class TelegramWorker:
                 self.secrets.save_session(saved_session)
         except Exception:
             manager.retry_after = time.monotonic() + RECONNECT_COOLDOWN
+            self._set_connection_state('error', 'reconnect_required')
             raise
 
     async def _dispatch(self, operation: str, *args):
         # Never use the same Telegram session on two routes concurrently.
+        # A foreground operation need not wait for the tray's idle heartbeat.
+        health = getattr(self, '_tray_health_task', None)
+        if health is not None and health is not asyncio.current_task() and not health.done():
+            health.cancel()
         async with self._connection_lock:
-            manager = self.smart_connect
-            authenticated_ops = {"list_dialogs", "mark_read", "force_mark_one", "inspect_dialog",
-                                 "leave_dialog", "refresh_unread_counts"}
-            auto = manager.mode == "auto" and manager.authorized and operation in authenticated_ops
-            recovered = False
-            if auto and (self.client is None or not self.client.is_connected() or manager.needs_switch):
-                # A silent background poll must not hold up the next foreground action
-                # by starting a potentially long search for a different proxy.
-                if operation == "refresh_unread_counts":
-                    manager.mark_failed()
-                    raise SmartConnectionError("Прокси требует переподключения / Reconnect required")
-                await self._recover_auto_connection()
-                recovered = True
-            fn = getattr(self, f"_op_{operation}")
+            if operation == 'connect':
+                self._tray_snapshot_ready = False
+                self._set_connection_state('connecting')
+            elif operation in _AUTH_OPERATIONS:
+                self._set_connection_state('connecting')
             try:
-                if operation == "fetch_avatars":
-                    if manager.mode == "auto" and manager.needs_switch:
-                        return None
-                    return await asyncio.wait_for(fn(*args), timeout=12)
-                if operation == "refresh_unread_counts":
-                    return await _telegram_rpc(fn(*args), BACKGROUND_COUNTS_TIMEOUT)
-                return await fn(*args)
+                result = await self._dispatch_locked(operation, *args)
+            except asyncio.CancelledError:
+                if operation in _AUTH_OPERATIONS:
+                    self._set_connection_state('disconnected', 'cancelled')
+                elif getattr(self, '_connection_state', None) == ('connecting', 'reconnecting'):
+                    self._set_connection_state('error', 'reconnect_required')
+                raise
             except Exception as exc:
-                if not (auto and network_error(exc)):
-                    raise
+                self._report_operation_failure(operation, args, exc)
+                raise
+            self._report_operation_success(operation, result)
+            return result
+
+    def _report_operation_failure(self, operation, args, exc):
+        if operation in ('test_connection', 'scan_proxies', 'fetch_avatars'):
+            return  # Diagnostics and thumbnail failures are not account failures.
+        if operation == 'list_dialogs':
+            self._tray_snapshot_ready = False
+        if operation == 'connect':
+            if len(args) > 2 and args[2] is not None and args[2].is_set():
+                self._set_connection_state('disconnected', 'cancelled')
+            else:
+                self._set_connection_state('error', 'connect_failed')
+        elif isinstance(exc, TelegramAuthorizationRequired):
+            self._set_connection_state('error', 'auth_lost')
+        elif network_error(exc):
+            self._set_connection_state('error', 'network')
+        elif isinstance(exc, SmartConnectionError) and operation in _ACTIVE_OPERATIONS:
+            self._set_connection_state('error', 'reconnect_required')
+        elif operation == 'list_dialogs':
+            if isinstance(exc, TelegramCooldownError) or type(exc).__name__ == 'FloodWaitError':
+                if getattr(self, '_connection_state', ('', ''))[0] == 'connecting':
+                    self._set_connection_state('error', 'sync_paused')
+            else:
+                self._set_connection_state('error', 'sync_failed')
+        elif operation in _AUTH_OPERATIONS:
+            # Wrong code/password or an expired QR does not mean a broken proxy.
+            self._set_connection_state('disconnected', 'auth_required')
+        elif getattr(self, '_connection_state', None) == ('connecting', 'reconnecting'):
+            self._set_connection_state('error', 'check_failed')
+
+    def _report_operation_success(self, operation, result):
+        if operation in _AUTH_OPERATIONS:
+            if isinstance(result, dict) and result.get('authorized'):
+                self._tray_snapshot_ready = False
+                self._set_connection_state('connecting', 'initial_sync')
+            else:
+                self._set_connection_state('disconnected', 'auth_required')
+        elif operation == 'logout':
+            self._tray_snapshot_ready = False
+            self._set_connection_state('disconnected')
+        elif operation == 'list_dialogs':
+            self._tray_snapshot_ready = True
+            self._set_connection_state('connected')
+        elif operation == 'refresh_unread_counts' and result:
+            # Nonempty counts are a real Telegram RPC response, not a local no-op.
+            if getattr(self, '_tray_snapshot_ready', False) and not getattr(self.smart_connect, 'needs_switch', False):
+                self._set_connection_state('connected')
+        elif operation in _ACTIVE_OPERATIONS and getattr(self, '_connection_state', None) == ('connecting', 'reconnecting'):
+            # Successful handoff already verified get_me(). Never replace a red
+            # status emitted by an internally caught network failure during a write.
+            self._set_connection_state('connected')
+
+    async def _dispatch_locked(self, operation: str, *args):
+        manager = self.smart_connect
+        auto = manager.mode == "auto" and manager.authorized and operation in _ACTIVE_OPERATIONS
+        recovered = False
+        if auto and (self.client is None or not self.client.is_connected() or manager.needs_switch):
+            # A silent background poll must not hold up the next foreground action
+            # by starting a potentially long search for a different proxy.
+            if operation == "refresh_unread_counts":
                 manager.mark_failed()
-                # Only a read-only full snapshot is safe to repeat automatically.
-                # Retry it once on a different route, never replay a write.
-                if operation != "list_dialogs" or recovered:
-                    raise
-                await self._recover_auto_connection()
-                try:
-                    return await fn(*args)
-                except Exception as retry_exc:
-                    if network_error(retry_exc):
-                        manager.mark_failed()
-                    raise
+                raise SmartConnectionError("Прокси требует переподключения / Reconnect required")
+            await self._recover_auto_connection()
+            recovered = True
+        fn = getattr(self, f"_op_{operation}")
+        try:
+            if operation == "fetch_avatars":
+                if manager.mode == "auto" and manager.needs_switch:
+                    return None
+                return await asyncio.wait_for(fn(*args), timeout=12)
+            if operation == "refresh_unread_counts":
+                return await _telegram_rpc(fn(*args), BACKGROUND_COUNTS_TIMEOUT)
+            return await fn(*args)
+        except Exception as exc:
+            if not (auto and network_error(exc)):
+                raise
+            manager.mark_failed()
+            # Only a read-only full snapshot is safe to repeat automatically.
+            # Retry it once on a different route, never replay a write.
+            if operation != "list_dialogs" or recovered:
+                raise
+            await self._recover_auto_connection()
+            try:
+                return await fn(*args)
+            except Exception as retry_exc:
+                if network_error(retry_exc):
+                    manager.mark_failed()
+                raise
 
     async def _op_connect(self, api_id: int, api_hash: str, stop_event=None):
         # Keep the Telegram session and API keys in the existing DPAPI store.
@@ -227,6 +376,7 @@ class TelegramWorker:
         # proxy or direct connection. Only auto mode may choose a new route.
         if not network_error(exc):
             return False
+        self._set_connection_state('error', 'network')
         manager = getattr(self, "smart_connect", None)
         if manager is not None and manager.mode == "auto" and manager.authorized:
             manager.mark_failed()
@@ -244,6 +394,7 @@ class TelegramWorker:
         qr = await _telegram_rpc(self.client.qr_login())
         # Temporary login token: never print, save in logs or send to external servers.
         self.events.put({"kind": "qr_ready", "url": qr.url})
+        self._set_connection_state('disconnected', 'auth_required')
         try:
             user = await qr.wait(timeout=60)
         except SessionPasswordNeededError:
@@ -314,7 +465,7 @@ class TelegramWorker:
 
     async def _op_list_dialogs(self):
         if not self.client or not await _telegram_rpc(self.client.is_user_authorized()):
-            raise RuntimeError("Необходима авторизация Telegram")
+            raise TelegramAuthorizationRequired("Необходима авторизация Telegram")
         self._assert_not_cooled_down()
         try:
             raw = await self._fetch_dialogs(report=True)
@@ -334,7 +485,7 @@ class TelegramWorker:
         """
         from telethon import functions
         if not self.client or not await _telegram_rpc(self.client.is_user_authorized()):
-            raise RuntimeError("Необходима авторизация Telegram")
+            raise TelegramAuthorizationRequired("Необходима авторизация Telegram")
         self._assert_not_cooled_down()
         ident = str(ident)
         dialog = self.dialogs.get(ident)
@@ -390,7 +541,7 @@ class TelegramWorker:
     async def _op_refresh_unread_counts(self, ids: list[str]) -> dict[str, dict]:
         """Read-only messages.getPeerDialogs, batched to avoid full-history polling."""
         if not self.client or not await _telegram_rpc(self.client.is_user_authorized()):
-            raise RuntimeError("Необходима авторизация Telegram")
+            raise TelegramAuthorizationRequired("Необходима авторизация Telegram")
         self._assert_not_cooled_down()
         from telethon import functions, types, utils
         known = []
@@ -492,7 +643,7 @@ class TelegramWorker:
         from telethon import functions, types
         ident = str(ident)
         if not self.client or not await _telegram_rpc(self.client.is_user_authorized()):
-            raise RuntimeError("Необходима авторизация Telegram")
+            raise TelegramAuthorizationRequired("Необходима авторизация Telegram")
         self._assert_not_cooled_down()
         d = self.dialogs.get(ident)
         if d is None:
@@ -547,7 +698,7 @@ class TelegramWorker:
         """Explicitly mark one chosen dialog read even when cached unread_count is zero."""
         ident = str(ident)
         if not self.client or not await _telegram_rpc(self.client.is_user_authorized()):
-            raise RuntimeError("Необходима авторизация Telegram")
+            raise TelegramAuthorizationRequired("Необходима авторизация Telegram")
         self._assert_not_cooled_down()
         d = self.dialogs.get(ident)
         if d is None:
@@ -643,7 +794,7 @@ class TelegramWorker:
         """
         from telethon.errors import FloodWaitError
         if not self.client or not await _telegram_rpc(self.client.is_user_authorized()):
-            raise RuntimeError("Необходима авторизация Telegram")
+            raise TelegramAuthorizationRequired("Необходима авторизация Telegram")
         ids = list(dict.fromkeys(str(ident) for ident in ids))
         requested = len(ids)
         # Cached dialog entities are reusable. Do not paginate 600+ dialogs on

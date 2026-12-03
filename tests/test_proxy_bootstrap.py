@@ -47,21 +47,31 @@ def test_empty_cache_bootstraps_without_any_https_feed_or_direct_connection():
 
 
 def test_unreachable_feeds_do_not_prevent_later_local_candidate():
-    candidates=[replace(P1,port=10000+n) for n in range(AUTO_PARALLELISM+5)]
-    called=[]; fetched=[]
-    async def open_(p,*args,**kwargs):
-        called.append(p)
-        if p!=candidates[-1]:
-            raise TimeoutError()
-        return FakeClient(), SimpleNamespace(first_name='Test')
-    def fetch(path):
-        fetched.append(path)
-        raise OSError('HTTPS unavailable')
-    manager=SmartConnector(FakeCache(),opener=open_,resolver=resolved,fetcher=fetch,
-                           bootstrap=lambda:candidates)
-    assert run(manager.connect(AUTO,123,SECRET,'session')).endpoint==candidates[-1]
-    assert called==candidates+[candidates[-1]] and None not in called
-    assert len(fetched)==3
+    async def scenario():
+        candidates=[replace(P1,port=10000+n) for n in range(AUTO_PARALLELISM+5)]
+        called=[]; fetched=[]
+        loop=asyncio.get_running_loop()
+        failed_sources=asyncio.Event()
+        async def open_(p,*args,**kwargs):
+            called.append(p)
+            if p!=candidates[-1]:
+                raise TimeoutError()
+            # This scenario explicitly exercises *all* failed feeds before a
+            # later local success. Without this ordering the correct early
+            # winner can cancel the downloader after only one/two sources.
+            await asyncio.wait_for(failed_sources.wait(),timeout=5)
+            return FakeClient(), SimpleNamespace(first_name='Test')
+        def fetch(path):
+            fetched.append(path)
+            if len(fetched)==len(AUTO.sources):
+                loop.call_soon_threadsafe(failed_sources.set)
+            raise OSError('HTTPS unavailable')
+        manager=SmartConnector(FakeCache(),opener=open_,resolver=resolved,fetcher=fetch,
+                               bootstrap=lambda:candidates)
+        assert (await manager.connect(AUTO,123,SECRET,'session')).endpoint==candidates[-1]
+        assert called==candidates+[candidates[-1]] and None not in called
+        assert fetched==list(AUTO.sources)
+    run(scenario())
 
 
 def test_auto_without_consent_does_not_load_bootstrap_or_open_sockets():

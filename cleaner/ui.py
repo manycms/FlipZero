@@ -89,6 +89,9 @@ class CleanerUI:
         self.tray = TrayController(self.tray_events)
         self._tray_hidden = False
         self._tray_ready = False
+        self._tray_connection_state = 'disconnected'
+        self._tray_connection_detail = ''
+        self._next_tray_health = time.monotonic() + 90
         self.events = queue.Queue()
         self.worker = TelegramWorker(self.events, self.secret_store)
         self.dialogs: list[dict] = []
@@ -1537,6 +1540,7 @@ class CleanerUI:
             self.settings.language = language
             self._save_settings()
             self._render()
+            self._sync_tray_status()
 
     def _choose_filter(self, key, label):
         self.filter_var.set(key)
@@ -1682,6 +1686,7 @@ class CleanerUI:
             self._cancel_auto()
         self._update_auto_button()
         self._update_counters()
+        self._sync_tray_status()
         self._log(self.t("Автоматизация: ", "Automation: ") +
                   (self.t("включена", "enabled") if self.settings.auto_enabled else self.t("выключена", "disabled")))
 
@@ -1992,6 +1997,7 @@ class CleanerUI:
         try:
             saved = self.secret_store.load()
         except Exception:
+            self._set_tray_connection('error', 'session_error')
             self._set_status(self.t("Не удалось расшифровать локальную сессию.",
                                     "Cannot decrypt local session."))
             return
@@ -2030,12 +2036,14 @@ class CleanerUI:
         self.busy = operation
         self._update_connect_button()
         self._update_counters()
+        self._sync_tray_status()
 
     def _clear_busy(self):
         self.busy = ""
         self._connection_stop = None
         self._update_connect_button()
         self._update_counters()
+        self._sync_tray_status()
 
     def _start(self, operation, *args):
         if self.busy:
@@ -2078,6 +2086,7 @@ class CleanerUI:
         stop = threading.Event()
         if self._start("connect", int(api_id), api_hash, stop):
             self._connection_stop = stop
+            self._set_tray_connection('connecting')
             self._set_status(self.t("Подключение к Telegram...", "Connecting to Telegram..."))
             return True
         return False
@@ -2176,6 +2185,7 @@ class CleanerUI:
             return
         try:
             self.secret_store.clear_session()
+            self._set_tray_connection('disconnected', 'auth_required')
             self._set_status(self.t("Сессия удалена. Перезапустите FlipZero.",
                                     "Session cleared. Restart FlipZero."))
             messagebox.showinfo("FlipZero", self.t("Перезапустите программу для нового входа.",
@@ -2185,7 +2195,12 @@ class CleanerUI:
 
     def _update_dialog_sync_footer(self):
         state = getattr(self, "_dialog_sync_state", "ready")
-        if not self.authorized:
+        connection = getattr(self, '_tray_connection_state', '')
+        if connection == 'error':
+            ru, en, color = "Telegram: ошибка соединения", "Telegram: connection error", "muted"
+        elif connection == 'connecting' and state != 'loading':
+            ru, en, color = "Telegram: подключение…", "Telegram: connecting…", "muted"
+        elif not self.authorized:
             ru, en, color = "Telegram: не подключён", "Telegram: disconnected", "muted"
         elif state == "loading":
             ru, en, color = "Telegram: загрузка списка", "Telegram: loading chats", "muted"
@@ -2264,7 +2279,13 @@ class CleanerUI:
             while True:
                 event = self.events.get_nowait()
                 kind = event.get("kind")
-                if kind == "connection_status":
+                if kind == 'connection_state':
+                    self._set_tray_connection(event['state'], event.get('detail', ''))
+                elif kind == 'connection_cooldown':
+                    self._telegram_cooldown_until = max(
+                        getattr(self, '_telegram_cooldown_until', 0.0),
+                        time.monotonic() + max(0, int(event.get('seconds', 0))))
+                elif kind == "connection_status":
                     self._set_status(event["message"])
                     panel = getattr(self, "connection_dialog", None)
                     if panel is not None and not panel.closed and panel.testing:
@@ -2357,7 +2378,7 @@ class CleanerUI:
                         panel = getattr(self, "connection_dialog", None)
                         if panel is not None and not panel.closed and panel.window.winfo_exists():
                             panel.connection_finished(error=event["error"])
-                        else:
+                        elif not getattr(self, "_tray_hidden", False):
                             self._open_connection_settings()
                             panel = getattr(self, "connection_dialog", None)
                             if panel is not None and not panel.closed:
@@ -2396,6 +2417,8 @@ class CleanerUI:
         if (time.monotonic() >= self._next_unread_refresh and not self.busy
                 and not self._unread_refresh_busy):
             self._begin_unread_refresh()
+        self._maybe_check_tray_health()
+        self._sync_tray_status()
         self._update_auto_status()
         self.root.after(500, self._poll)
 
@@ -2704,11 +2727,46 @@ class CleanerUI:
         except tk.TclError:
             pass
 
+    def _set_tray_connection(self, state, detail=''):
+        self._tray_connection_state = state
+        self._tray_connection_detail = detail
+        if state == 'connected':
+            self._next_tray_health = time.monotonic() + 90
+        self._sync_tray_status()
+        self._update_dialog_sync_footer()
+
+    def _sync_tray_status(self):
+        tray = getattr(self, 'tray', None)
+        update = getattr(tray, 'set_status', None)
+        if not callable(update):
+            return
+        update(getattr(self, '_tray_connection_state', 'disconnected'),
+               detail=getattr(self, '_tray_connection_detail', ''),
+               language=self.settings.language,
+               activity=getattr(self, 'busy', ''),
+               automation=self.settings.auto_enabled,
+               paused=time.monotonic() < getattr(self, '_telegram_cooldown_until', 0.0))
+
+    def _maybe_check_tray_health(self):
+        # Even with auto-mark disabled and no selected chats, the tray needs
+        # a real liveness signal. Keep it independent of the UI's busy state.
+        now = time.monotonic()
+        if (not self.authorized or self.busy or getattr(self, '_unread_refresh_busy', False)
+                or getattr(self, '_update_downloading', False)
+                or now < getattr(self, '_telegram_cooldown_until', 0.0)
+                or now < getattr(self, '_next_tray_health', float('inf'))):
+            return
+        self._next_tray_health = now + 90
+        request = getattr(self.worker, 'request_connection_health', None)
+        if callable(request):
+            request()
+
     def _ensure_tray(self) -> bool:
         """Start one persistent icon; never hide a window without one."""
         tray = getattr(self, "tray", None)
         if tray is None:
             return False
+        self._sync_tray_status()
         started = tray.start(resource_file("FlipZero-256.png"), self.settings.language)
         if not started:
             self._tray_ready = False

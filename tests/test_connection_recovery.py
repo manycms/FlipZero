@@ -84,6 +84,10 @@ def test_first_dialog_snapshot_recovers_from_stalled_proxy(monkeypatch):
         assert set(worker.dialogs) == {'-10002'}
         assert result['dialogs'][0]['unread'] == 9
         assert worker.smart_connect.active == P2 and not worker.smart_connect.needs_switch
+        tray_events = [(e['state'], e.get('detail', '')) for e in worker.events.queue
+                       if e.get('kind') == 'connection_state']
+        assert ('connecting', 'reconnecting') in tray_events
+        assert tray_events[-1] == ('connected', '')
         assert not worker._connection_lock.locked()
         worker.secrets.save_session.assert_not_called()
     asyncio.run(case())
@@ -155,7 +159,7 @@ def test_slow_pagination_is_allowed_while_making_progress(monkeypatch):
         worker, _ = make_worker(Paginated(), mode='direct')
         result = await worker._dispatch('list_dialogs')
         assert len(result['dialogs']) == 201
-        reports = list(worker.events.queue)
+        reports = [event for event in worker.events.queue if event.get('kind') == 'connection_status']
         assert len(reports) == 2 and '200' in reports[-1]['message']
     asyncio.run(case())
 

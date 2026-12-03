@@ -23,7 +23,7 @@ I subscribe to Telegram channels that I don't need to read every day. Instead of
 - Select channels, groups and optionally personal chats or bots; protected and hidden chats are excluded from mark-read passes.
 - Mark selected chats as read manually, or automatically at a chosen interval while FlipZero is running.
 - Check unread counters and forum topics, view operation results in the local journal, and export the journal.
-- Run in the Windows notification area, with optional Windows startup.
+- Run in the Windows notification area, with optional Windows startup. The tray icon and tooltip show disconnected (gray), connecting or reconnecting (yellow), connected (green) and connection error (red). Connection monitoring continues while the window is hidden, even when automatic marking is disabled.
 - Use English or Russian, with light and dark themes.
 - Configure Smart Connect before login: direct/VPN, SOCKS5, MTProto classic/dd, Fake TLS and WEB proxy transports; import proxy links or lists and check availability. Public proxy use is opt-in and connectivity depends on your network.
 

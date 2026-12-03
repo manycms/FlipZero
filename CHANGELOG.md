@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.7.5 (2026-12-03) - Live tray connection status
+
+- Four matching tray icons indicate disconnected (gray), connecting or reconnecting (yellow), connected (green) and connection error (red).
+- Show a localized connection and automation status in the tray tooltip, without exposing credentials or account details.
+- Confirm the initial chat snapshot before showing a healthy connection; detect connection loss while the window is hidden, including when automation is disabled.
+- Check idle Telegram connectivity every 90 seconds with a bounded 10-second timeout. Foreground operations take priority; respect Telegram cooldowns and avoid duplicate tray icons.
+- Add regression tests for connection transitions, background probes and native icon updates; retain existing proxy settings, protected chats and local dependencies.
+
 ## 1.7.4 (2026-12-02) - Connection recovery
 
 - Includes the Smart Connect improvements in 1.7.3: six concurrent proxy probes, first successful Telegram route selected immediately, no eight-attempt limit, and one main connect/stop action.
