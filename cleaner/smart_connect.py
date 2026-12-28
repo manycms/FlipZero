@@ -59,6 +59,27 @@ class SmartConnectionError(RuntimeError):
     pass
 
 
+class ConnectionCleanupError(SmartConnectionError):
+    """The previous transport might still be alive; do not reuse its key."""
+
+    def __init__(self):
+        super().__init__("Не удалось закрыть старое соединение. Перезапустите FlipZero / Restart FlipZero to reconnect")
+
+
+class SessionInvalidatedError(SmartConnectionError):
+    """Telegram no longer recognizes a previously authorized session."""
+
+    def __init__(self):
+        super().__init__("Сессия Telegram недействительна. Выполните вход повторно / Sign in again")
+
+
+def session_invalidated(exc: BaseException) -> bool:
+    # AuthKeyNotFound is deliberately excluded: it may be temporary.
+    return isinstance(exc, SessionInvalidatedError) or type(exc).__name__ in {
+        "AuthKeyDuplicatedError", "AuthKeyUnregisteredError", "SessionRevokedError",
+        "SessionExpiredError"}
+
+
 class ScanStopped(Exception):
     pass
 
@@ -503,10 +524,21 @@ def network_error(exc: BaseException) -> bool:
 async def disconnect_client(client) -> None:
     if client is not None:
         # A previous authenticated client must be disconnected before trying a new route.
-        try:
+        async def close():
             await asyncio.wait_for(client.disconnect(), timeout=6)
+        task = asyncio.create_task(close())
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Stop/cancel must not abandon the transport and release the lock
+            # while its connection is still alive.
+            try:
+                await task
+            except (Exception, asyncio.CancelledError):
+                raise ConnectionCleanupError() from None
+            raise
         except Exception:
-            raise SmartConnectionError("Не удалось закрыть старое соединение. Перезапустите FlipZero / Restart FlipZero to reconnect") from None
+            raise ConnectionCleanupError() from None
 
 
 async def open_client(endpoint: Endpoint | None, api_id: int, api_hash: str, session: str,
@@ -529,7 +561,17 @@ async def open_client(endpoint: Endpoint | None, api_id: int, api_hash: str, ses
         user = await asyncio.wait_for(handshake(), (28 if endpoint.kind == "web" else 15) if endpoint else 35)
         return client, user
     except BaseException as exc:
-        await disconnect_client(client)
+        try:
+            await disconnect_client(client)
+        except ConnectionCleanupError as close_error:
+            # Keep definitive authorization failure even if cleanup also fails.
+            if session and session_invalidated(exc):
+                raise close_error from exc
+            raise
+        except asyncio.CancelledError:
+            if session and session_invalidated(exc):
+                raise exc
+            raise
         if isinstance(exc, ValueError):
             raise SmartConnectionError("Ошибка параметров транспорта Telegram / Invalid transport parameters") from None
         raise
@@ -669,6 +711,10 @@ class SmartConnector:
             outcome = (await asyncio.gather(task, return_exceptions=True))[0]
             if isinstance(outcome, Connected):
                 await disconnect_client(outcome.client)
+            elif isinstance(outcome, ConnectionCleanupError):
+                raise outcome
+            elif not probe and session and isinstance(outcome, Exception) and session_invalidated(outcome):
+                raise outcome
             raise
         if not probe:
             self.active, self.label = result.endpoint, result.label
@@ -706,15 +752,26 @@ class SmartConnector:
                 async with asyncio.timeout(timeout):
                     client, user = await self.opener(actual, api_id, api_hash,
                                                       '' if temporary else session, probe=temporary)
-                if not temporary and require_authorized and user is None:
+                if not temporary and (session or require_authorized) and user is None:
                     old, client = client, None
-                    await disconnect_client(old)
-                    raise SmartConnectionError("Сессия Telegram требует повторного входа / Sign in again")
+                    try:
+                        await disconnect_client(old)
+                    except ConnectionCleanupError as close_error:
+                        raise close_error from SessionInvalidatedError()
+                    except asyncio.CancelledError:
+                        raise SessionInvalidatedError() from None
+                    raise SessionInvalidatedError()
                 label = actual.label() if actual else "Прямое подключение / Direct (VPN)"
                 result = Connected(client, user, label, int((time.monotonic()-start)*1000), endpoint)
                 client = None  # Ownership transfers to the selection loop.
                 return result, actual
             except Exception as exc:
+                # Probe keys are disposable and must never invalidate a user's
+                # saved session. Only the authenticated handoff may do that.
+                if temporary and session_invalidated(exc):
+                    if automatic:
+                        return None
+                    raise SmartConnectionError("Не удалось проверить Telegram / Telegram probe failed") from None
                 if automatic and (network_error(exc) or isinstance(exc, ProxyConfigError)):
                     if endpoint is not None and not probe:
                         self.bad[endpoint] = time.monotonic() + BAD_TTL

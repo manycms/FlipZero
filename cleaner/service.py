@@ -12,7 +12,8 @@ from .config import data_dir, atomic_write
 
 from .security import SecretStore
 from .smart_connect import (SmartConnector, ConnectionStore, SmartConnectionError,
-                            ProxyConfigError, RECONNECT_COOLDOWN, disconnect_client, network_error)
+                            ProxyConfigError, RECONNECT_COOLDOWN, disconnect_client, network_error,
+                            ConnectionCleanupError, SessionInvalidatedError, session_invalidated)
 from .dialog_filter import split_active_dialogs
 from .forum_topics import is_forum, topic_summary, page_offset, overview
 
@@ -60,6 +61,8 @@ class TelegramWorker:
         self._connection_lock = asyncio.Lock()
         self.smart_connect = SmartConnector(report=self._report_connection)
         self._connection_credentials = None
+        self._discard_session_pending = False
+        self._unsafe_transport = False
         self._connection_state = ('disconnected', '')
         self._tray_snapshot_ready = False
         self._tray_health_task = None
@@ -118,8 +121,11 @@ class TelegramWorker:
                              and manager.authorized and manager.needs_switch
                              and not isinstance(exc, TelegramCooldownError)
                              and type(exc).__name__ != "FloodWaitError")
+                auth_failure = operation not in ("test_connection", "scan_proxies") and (
+                    session_invalidated(exc) or isinstance(exc, ConnectionCleanupError))
                 self.events.put({"kind": "error", "operation": operation,
-                                 "error": safe_error(exc), "retryable": retryable})
+                                 "error": safe_error(exc), "retryable": retryable and not auth_failure,
+                                 "auth_failure": auth_failure})
         fut.add_done_callback(on_done)
 
     def _set_connection_state(self, state, detail=''):
@@ -169,11 +175,17 @@ class TelegramWorker:
                     return
                 user = await _telegram_rpc(self.client.get_me(), TRAY_HEALTH_TIMEOUT)
                 if user is None:
-                    self._set_connection_state('error', 'auth_lost')
+                    # A foreground operation may cancel an idle RPC, but not
+                    # the terminal session cleanup that follows it.
+                    self._tray_health_task = None
+                    await self._invalidate_session()
                 elif getattr(self, '_tray_snapshot_ready', False):
                     self._set_connection_state('connected')
             except Exception as exc:
-                if type(exc).__name__ == 'FloodWaitError' and hasattr(exc, 'seconds'):
+                if session_invalidated(exc):
+                    self._tray_health_task = None
+                    await self._invalidate_session(duplicated=type(exc).__name__ == 'AuthKeyDuplicatedError')
+                elif type(exc).__name__ == 'FloodWaitError' and hasattr(exc, 'seconds'):
                     self._register_flood(exc.seconds)
                 elif network_error(exc):
                     self._proxy_network_failed(exc)
@@ -181,6 +193,55 @@ class TelegramWorker:
                     self._set_connection_state('error', 'check_failed')
             finally:
                 self._tray_health_task = None
+
+    def _pause_account(self):
+        """Stop all account work, including pending automatic route changes."""
+        manager = self.smart_connect
+        manager.authorized = False
+        manager.needs_switch = False
+        manager.label = ""
+        self._connection_credentials = None
+        self._tray_snapshot_ready = False
+        self.dialogs = {}
+        self.excluded_reasons = {}
+        self._avatar_account_id = None
+        self.phone = self.phone_code_hash = ""
+
+    async def _invalidate_session(self, *, cleanup_failed=False, duplicated=False):
+        """Called under the connection lock, never while a second client dials.
+
+        Only discard the invalid authorization key, not API credentials, chat
+        preferences, or other Telegram sessions. A failed DPAPI write must not
+        permit this process to reuse the stale key.
+        """
+        self._pause_account()
+        self._discard_session_pending = True
+        self._unsafe_transport = getattr(self, '_unsafe_transport', False) or cleanup_failed
+        try:
+            await disconnect_client(self.client)
+            self.client = None
+        except ConnectionCleanupError:
+            self._unsafe_transport = True
+        try:
+            self.secrets.save_session("")
+            self._discard_session_pending = False
+        except Exception:
+            # Preserve the protected store on disk and retry its write only on
+            # an explicit Connect. No sensitive exception data crosses threads.
+            pass
+        self._set_connection_state('error', 'auth_lost')
+        self.events.put({'kind': 'session_invalidated',
+                         'restart_required': self._unsafe_transport,
+                         'duplicated': duplicated,
+                         'storage_error': self._discard_session_pending})
+
+    def _block_unsafe_transport(self):
+        # A failed dial may have lost its client reference. Never try another
+        # route with this process until the previous process has exited.
+        self._unsafe_transport = True
+        self._pause_account()
+        self._set_connection_state('error', 'restart_required')
+        self.events.put({'kind': 'session_blocked'})
 
     async def _recover_auto_connection(self):
         """Keep the old auth key, close its transport, then select ONE new route."""
@@ -233,6 +294,17 @@ class TelegramWorker:
                     self._set_connection_state('error', 'reconnect_required')
                 raise
             except Exception as exc:
+                if operation not in ('test_connection', 'scan_proxies'):
+                    cleanup_failed = isinstance(exc, ConnectionCleanupError)
+                    if session_invalidated(exc) or (cleanup_failed and exc.__cause__ is not None
+                                                    and session_invalidated(exc.__cause__)):
+                        cause = exc.__cause__ if cleanup_failed else exc
+                        await self._invalidate_session(cleanup_failed=cleanup_failed,
+                                                       duplicated=type(cause).__name__ == 'AuthKeyDuplicatedError')
+                        raise
+                    if cleanup_failed:
+                        self._block_unsafe_transport()
+                        raise
                 self._report_operation_failure(operation, args, exc)
                 raise
             self._report_operation_success(operation, result)
@@ -290,6 +362,8 @@ class TelegramWorker:
 
     async def _dispatch_locked(self, operation: str, *args):
         manager = self.smart_connect
+        if getattr(self, '_unsafe_transport', False) and operation in (_AUTH_OPERATIONS | _ACTIVE_OPERATIONS | {'fetch_avatars'}):
+            raise ConnectionCleanupError()
         auto = manager.mode == "auto" and manager.authorized and operation in _ACTIVE_OPERATIONS
         recovered = False
         if auto and (self.client is None or not self.client.is_connected() or manager.needs_switch):
@@ -342,6 +416,12 @@ class TelegramWorker:
         self.smart_connect.retry_after = 0.0
         self.smart_connect.bad.clear()
         self._connection_credentials = (api_id, api_hash)
+        if getattr(self, '_discard_session_pending', False):
+            try:
+                self.secrets.save_session("")
+            except Exception:
+                raise SessionInvalidatedError() from None
+            self._discard_session_pending = False
         saved = self.secrets.load()
         connected = await self.smart_connect.connect(options, api_id, api_hash, saved.get("session", ""),
                                                        stopped=stop_event.is_set if stop_event is not None else lambda: False)
@@ -374,6 +454,10 @@ class TelegramWorker:
     def _proxy_network_failed(self, exc: BaseException) -> bool:
         # Stop the current write pass on any transport loss, including a manual
         # proxy or direct connection. Only auto mode may choose a new route.
+        # Do not let per-chat error handling swallow a definitive auth failure
+        # and continue a write pass with an already-invalidated key.
+        if session_invalidated(exc):
+            raise exc
         if not network_error(exc):
             return False
         self._set_connection_state('error', 'network')
@@ -392,15 +476,27 @@ class TelegramWorker:
         if not self.client:
             raise RuntimeError("Сначала подключитесь к Telegram API")
         qr = await _telegram_rpc(self.client.qr_login())
-        # Temporary login token: never print, save in logs or send to external servers.
-        self.events.put({"kind": "qr_ready", "url": qr.url})
-        self._set_connection_state('disconnected', 'auth_required')
+        # Arm Telethon's login update handler before exposing the QR to Tk.
+        # Use the actual Telegram token expiry, not a hard-coded 60 seconds.
+        # A separate overall deadline also bounds stalled finalization RPCs.
+        waiter = asyncio.create_task(qr.wait())
         try:
-            user = await qr.wait(timeout=60)
+            await asyncio.sleep(0)
+            if not waiter.done():
+                # Temporary token: never print, persist or send to analytics.
+                self.events.put({"kind": "qr_ready", "url": qr.url})
+                self._set_connection_state('disconnected', 'auth_required')
+            user = await asyncio.wait_for(waiter, timeout=90)
         except SessionPasswordNeededError:
             return {"need_password": True}
         except asyncio.TimeoutError:
             return {"expired": True}
+        finally:
+            if not waiter.done():
+                waiter.cancel()
+                await asyncio.gather(waiter, return_exceptions=True)
+        if user is None:
+            raise TelegramAuthorizationRequired("Telegram did not confirm QR sign-in")
         self._persist_session()
         return {"authorized": True, "name": display_name(user)}
 
@@ -779,6 +875,8 @@ class TelegramWorker:
                 elif blob is None:
                     empty.touch(exist_ok=True)
             except Exception as exc:
+                if session_invalidated(exc):
+                    raise
                 # Don't retry aggressively on rate limit. Future visits may try again next session.
                 if type(exc).__name__ == "FloodWaitError":
                     self._register_flood(getattr(exc, "seconds", 60))
@@ -1164,10 +1262,16 @@ def dialog_info(dialog) -> dict:
 def safe_error(exc: Exception) -> str:
     """Limit what is shown in the UI; do not forward unknown exception details."""
     name = type(exc).__name__
+    if name == "AuthKeyDuplicatedError":
+        return "Telegram аннулировал сессию из-за повторного использования ключа. Войдите заново"
+    if session_invalidated(exc):
+        return "Сессия Telegram недействительна. Выполните вход повторно"
     if isinstance(exc, (SmartConnectionError, ProxyConfigError)):
         return str(exc)[:240]
     if isinstance(exc, TelegramCooldownError):
         return f"Ограничение Telegram: пауза запросов ещё {exc.seconds} сек."
+    if isinstance(exc, TelegramAuthorizationRequired):
+        return "Telegram не подтвердил авторизацию. Подключитесь заново"
     known = {
         "PhoneCodeInvalidError": "Неверный код Telegram",
         "PhoneCodeExpiredError": "Срок действия кода истёк. Запросите новый",

@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.7.7 (2026-12-28) - QR login and 2FA
+
+- Show a compact dedicated password screen when Telegram requires two-step verification after QR or phone sign-in.
+- Arm the QR confirmation waiter before presenting the token, respect its real expiry and bound stalled finalization.
+- Display unsuccessful QR outcomes next to the code and in the footer; surface authorization failures explicitly.
+
+## 1.7.6 (2026-12-27) - Telegram session recovery
+
+- Handle invalidated Telegram authorization keys separately from proxy/network failures. Stop account operations, clear only the invalid DPAPI-protected session, and require an explicit new sign-in.
+- Detect authorization loss from the tray heartbeat and background operations. Show the sign-in requirement in the window and tray; keep saved API credentials and preferences.
+- Stop route changes if a previous transport cannot be closed; require a full restart rather than reusing the authorization key. Keep temporary proxy probes separate from the account.
+
 ## 1.7.5 (2026-12-03) - Live tray connection status
 
 - Four matching tray icons indicate disconnected (gray), connecting or reconnecting (yellow), connected (green) and connection error (red).

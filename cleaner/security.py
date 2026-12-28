@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import threading
 from ctypes import wintypes
 from pathlib import Path
 
@@ -50,6 +51,7 @@ def _dpapi(payload: bytes, encrypt: bool) -> bytes:
 class SecretStore:
     def __init__(self, path: Path | None = None):
         self.path = path or data_dir() / "auth.dpapi"
+        self._write_lock = threading.RLock()
 
     def load(self) -> dict:
         if not self.path.exists():
@@ -62,17 +64,27 @@ class SecretStore:
         packed = json.dumps(data, ensure_ascii=False).encode("utf-8")
         atomic_write(self.path, _dpapi(packed, True))
 
+    def save_credentials(self, api_id: str, api_hash: str) -> None:
+        # Tk and the Telegram worker share this store. Never let a credential
+        # write restore a session that the worker has just invalidated.
+        with self._write_lock:
+            data = self.load()
+            data.update(api_id=api_id, api_hash=api_hash)
+            self.save(data)
+
     def save_session(self, session: str) -> None:
-        data = self.load()
-        data["session"] = session
-        self.save(data)
+        with self._write_lock:
+            data = self.load()
+            data["session"] = session
+            self.save(data)
 
     def clear_session(self) -> None:
-        try:
-            data = self.load()
-        except (OSError, ValueError, TypeError, RuntimeError):
-            # Explicit user-requested reset also repairs an unreadable DPAPI file.
-            self.path.unlink(missing_ok=True)
-            return
-        data["session"] = ""
-        self.save(data)
+        with self._write_lock:
+            try:
+                data = self.load()
+            except (OSError, ValueError, TypeError, RuntimeError):
+                # Explicit user-requested reset also repairs an unreadable DPAPI file.
+                self.path.unlink(missing_ok=True)
+                return
+            data["session"] = ""
+            self.save(data)

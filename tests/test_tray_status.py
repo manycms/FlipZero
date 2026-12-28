@@ -34,7 +34,9 @@ def worker_for(*, mode='direct'):
     worker._tray_snapshot_ready = False
     worker._connection_state = ('disconnected', '')
     worker.smart_connect = SimpleNamespace(mode=mode, authorized=True, needs_switch=False, mark_failed=Mock())
-    worker.client = SimpleNamespace(get_me=AsyncMock(return_value=object()), is_connected=lambda: True)
+    worker.secrets = SimpleNamespace(save_session=Mock())
+    worker.client = SimpleNamespace(get_me=AsyncMock(return_value=object()), is_connected=lambda: True,
+                                    disconnect=AsyncMock())
     return worker
 
 

@@ -43,7 +43,8 @@ class FakeQR:
         self.url = 'tg://login?token=NONSECRET_TEST_TOKEN'
         self.fail = fail
     async def wait(self, timeout=None):
-        assert timeout == 60
+        assert timeout is None
+        await asyncio.sleep(0)
         if self.fail:
             raise asyncio.TimeoutError()
         return SimpleNamespace(first_name='Demo', last_name='User')

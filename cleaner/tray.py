@@ -25,6 +25,7 @@ _DETAILS = {
     'network': ('Нет ответа Telegram', 'Telegram not responding'),
     'reconnect_required': ('Требуется переподключение', 'Reconnect required'),
     'auth_lost': ('Требуется повторный вход', 'Please sign in again'),
+    'restart_required': ('Требуется перезапуск FlipZero', 'Restart FlipZero'),
     'check_failed': ('Не удалось проверить связь', 'Connection check failed'),
     'connect_failed': ('Не удалось подключиться', 'Connection failed'),
     'sync_failed': ('Не удалось обновить список чатов', 'Chat refresh failed'),

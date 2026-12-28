@@ -614,6 +614,26 @@ class CleanerUI:
         c = tk.Frame(card, bg=self.p["surface"])
         c.pack(fill="x", padx=28, pady=22)
 
+        # 2FA is its own compact step: do not push the password below the
+        # QR and phone-code forms on a small or high-DPI display.
+        if self.login_stage == 3:
+            self._label(c, self.t("Подтверждение входа: пароль 2FA", "Complete sign-in: 2FA password"),
+                        size=16, bold=True).pack(anchor="w")
+            self._label(c, self.t("Telegram требует пароль двухэтапной аутентификации. Введите облачный пароль Telegram, а не код из SMS.",
+                                  "Telegram requires your two-step verification password, not an SMS code."),
+                        color=self.p["muted"], wraplength=560).pack(anchor="w", pady=(6, 16))
+            pass_shell, self.password_entry = self._entry_shell(c, icon="\U0001f512", variable=self.password_var, secret=True)
+            pass_shell.pack(fill="x")
+            self.password_entry.bind("<Return>", lambda _event: self._sign_in_password())
+            actions = tk.Frame(c, bg=self.p["surface"])
+            actions.pack(anchor="w", pady=(16, 0))
+            self._btn(actions, self.t("Подтвердить", "Confirm"), self._sign_in_password,
+                      primary=True, padx=18, pady=9).pack(side="left")
+            self._btn(actions, self.t("Начать вход заново", "Start sign-in again"), self._connect,
+                      padx=16, pady=9).pack(side="left", padx=(10, 0))
+            self.password_entry.focus_set()
+            return
+
         if self.login_stage == 0:
             self._label(c, self.t("1. Способ подключения", "1. Connection method"), size=14, bold=True).pack(anchor="w")
             self._label(c, self.t("Нет VPN? Настройте бесплатный MTProto до входа в Telegram.",
@@ -700,18 +720,6 @@ class CleanerUI:
             code_shell, self.code_entry = self._entry_shell(code_row, icon="#", variable=self.code_var)
             code_shell.pack(side="left", fill="x", expand=True)
             self._btn(code_row, self.t("Войти", "Sign in"), self._sign_in_code, primary=True, padx=18, pady=9).pack(side="left", padx=(12, 0))
-
-        if self.login_stage >= 3:
-            divider = tk.Frame(c, height=1, bg=self.p["border"])
-            divider.pack(fill="x", pady=(20, 16))
-            self._label(c, self.t("Пароль 2FA", "2FA password"), size=14, bold=True).pack(anchor="w")
-            self._label(c, self.t("Введите пароль двухэтапной аутентификации Telegram.",
-                                  "Enter your Telegram two-step verification password."), color=self.p["muted"]).pack(anchor="w", pady=(4, 10))
-            pass_row = tk.Frame(c, bg=self.p["surface"])
-            pass_row.pack(fill="x")
-            pass_shell, self.password_entry = self._entry_shell(pass_row, icon="🔒", variable=self.password_var, secret=True)
-            pass_shell.pack(side="left", fill="x", expand=True)
-            self._btn(pass_row, self.t("Подтвердить", "Confirm"), self._sign_in_password, primary=True, padx=18, pady=9).pack(side="left", padx=(12, 0))
 
         bottom = self._card(frame, borderless=True)
         bottom.pack(fill="x")
@@ -2074,9 +2082,7 @@ class CleanerUI:
                                                      "Enter a valid API ID and API Hash (32 hex characters)."))
             return
         try:
-            data = self.secret_store.load()
-            data.update(api_id=api_id, api_hash=api_hash)
-            self.secret_store.save(data)
+            self.secret_store.save_credentials(api_id, api_hash)
         except Exception:
             messagebox.showerror("FlipZero", self.t("Не удалось защитить ключи Windows DPAPI.",
                                                      "Failed to secure keys with Windows DPAPI."))
@@ -2137,8 +2143,8 @@ class CleanerUI:
             self.qr_image = ImageTk.PhotoImage(image, master=self.root)
             self.qr_picture.configure(image=self.qr_image, text="")
             self.qr_picture.image = self.qr_image
-            self.qr_dialog_status.set(self.t("Отсканируйте код и подтвердите вход в Telegram. QR действует около минуты.",
-                                             "Scan and approve this sign-in in Telegram. QR expires in about a minute."))
+            self.qr_dialog_status.set(self.t("Отсканируйте код и подтвердите вход в Telegram. Код действует ограниченное время.",
+                                             "Scan and approve this sign-in in Telegram. The code is valid for a limited time."))
         except (ImportError, tk.TclError):
             self.qr_dialog_status.set(self.t("Не удалось построить QR. Запустите install.bat.",
                                              "Cannot render QR. Run install.bat."))
@@ -2156,6 +2162,12 @@ class CleanerUI:
                                              "Android: Telegram → Settings → Devices → Link Desktop Device."))
         self.qr_dialog = None
         self.qr_image = None
+
+    def _qr_outcome(self, message):
+        self._close_qr_dialog()
+        if hasattr(self, "qr_dialog_status"):
+            self.qr_dialog_status.set(message)
+        self._set_status(message)
 
     def _cancel_qr_login(self):
         self.worker.cancel_qr()
@@ -2193,10 +2205,57 @@ class CleanerUI:
         except Exception:
             messagebox.showerror("FlipZero", self.t("Ошибка сброса сессии", "Session reset failed"))
 
+    def _session_failure(self, event):
+        # Can arrive from a foreground operation, background counts, avatars,
+        # or the tray heartbeat. Do not clear another operation's busy flag.
+        self.authorized = False
+        self.account_name = ""
+        self.login_stage = 0
+        self.auto_deadline = None
+        self._dialog_retry_at = None
+        self._connection_retry_pending = False
+        self._dialog_sync_state = 'idle'
+        self._unread_refresh_generation += 1
+        self._unread_refresh_busy = False
+        self.dialogs = []
+        self.avatar_paths.clear()
+        self.avatar_requested.clear()
+        self.avatar_batch_busy = False
+        self.last_chat_results.clear()
+        self.last_topic_results.clear()
+        panel = getattr(self, "diagnostics_window", None)
+        if panel is not None and panel.winfo_exists():
+            panel._close()
+        self._diag_mark_pending_id = None
+        self._close_qr_dialog()
+        self._render()
+        if event.get('restart_required') or event['kind'] == 'session_blocked':
+            message = self.t("Старое соединение не закрыто. Выйдите из FlipZero через трей и запустите снова.",
+                             "Previous connection did not close. Exit FlipZero from the tray and restart.")
+        elif event.get('storage_error'):
+            message = self.t("Не удалось очистить недействительную сессию. Нажмите «Подключиться», чтобы повторить сброс.",
+                             "Could not clear the invalid session. Click Connect to retry the reset.")
+        elif event.get('duplicated'):
+            message = self.t("Telegram аннулировал сессию (AuthKeyDuplicatedError). Нажмите «Подключиться» и войдите заново.",
+                             "Telegram invalidated the session (AuthKeyDuplicatedError). Click Connect and sign in again.")
+        else:
+            message = self.t("Telegram аннулировал сессию. Нажмите «Подключиться» и войдите заново.",
+                             "Telegram invalidated the session. Click Connect and sign in again.")
+        self._session_failure_message = message
+        self._set_status(message)
+        self._log(message, mode="error")
+        panel = getattr(self, 'connection_dialog', None)
+        if panel is not None and not panel.closed:
+            panel.connection_finished(error=message)
+
     def _update_dialog_sync_footer(self):
         state = getattr(self, "_dialog_sync_state", "ready")
         connection = getattr(self, '_tray_connection_state', '')
-        if connection == 'error':
+        if connection == 'error' and getattr(self, '_tray_connection_detail', '') == 'auth_lost':
+            ru, en, color = "Telegram: требуется повторный вход", "Telegram: sign-in required", "muted"
+        elif connection == 'error' and getattr(self, '_tray_connection_detail', '') == 'restart_required':
+            ru, en, color = "Telegram: требуется перезапуск FlipZero", "Telegram: restart FlipZero", "muted"
+        elif connection == 'error':
             ru, en, color = "Telegram: ошибка соединения", "Telegram: connection error", "muted"
         elif connection == 'connecting' and state != 'loading':
             ru, en, color = "Telegram: подключение…", "Telegram: connecting…", "muted"
@@ -2281,6 +2340,8 @@ class CleanerUI:
                 kind = event.get("kind")
                 if kind == 'connection_state':
                     self._set_tray_connection(event['state'], event.get('detail', ''))
+                elif kind in ('session_invalidated', 'session_blocked'):
+                    self._session_failure(event)
                 elif kind == 'connection_cooldown':
                     self._telegram_cooldown_until = max(
                         getattr(self, '_telegram_cooldown_until', 0.0),
@@ -2313,7 +2374,9 @@ class CleanerUI:
                                 event.get("error", "Ошибка"))
                             self._next_unread_refresh = time.monotonic() + 120
                 elif kind == "qr_ready":
-                    self._render_qr(event["url"])
+                    if self.busy == "qr_login":
+                        self._render_qr(event["url"])
+                        self._set_status(self.t("QR готов. Подтвердите вход в Telegram.", "QR ready. Approve sign-in in Telegram."))
                 elif kind == "avatar_ready":
                     ident = str(event.get("id", ""))
                     path = event.get("path")
@@ -2329,6 +2392,13 @@ class CleanerUI:
                     self.avatar_batch_busy = False
                     self._on_visible_avatar_ids(())
                 elif kind == "error":
+                    if event.get('auth_failure'):
+                        self._clear_busy()
+                        message = getattr(self, '_session_failure_message', event['error'])
+                        self._set_status(message)
+                        if event['operation'] in ('qr_login', 'sign_in_password'):
+                            messagebox.showerror("FlipZero", message)
+                        continue  # This is not a proxy/settings problem.
                     if event.get("operation") == "connect" and self._retry_saved_connection():
                         continue
                     if event.get("operation") == "scan_proxies":
@@ -2384,6 +2454,8 @@ class CleanerUI:
                             if panel is not None and not panel.closed:
                                 panel.status.set(event["error"])
                     elif event["operation"] in ("request_code", "qr_login", "sign_in_code", "sign_in_password", "leave_dialog"):
+                        if event["operation"] == "qr_login":
+                            self._qr_outcome(event["error"])
                         messagebox.showerror("FlipZero", event["error"])
                     if event["operation"] == "list_dialogs" and self._dialog_retry_at is not None:
                         self._set_status(self.t("Нет ответа Telegram. Повтор через 60 сек. / ",
@@ -2455,19 +2527,22 @@ class CleanerUI:
             self._render()
             self._set_status(self.code_delivery_text)
         elif op == "qr_login":
-            self._close_qr_dialog()
             if result.get("authorized"):
+                self._close_qr_dialog()
                 self._authorized(result["name"])
             elif result.get("need_password"):
+                self._close_qr_dialog()
                 self.login_stage = 3
                 self._render()
                 self._set_status(self.t("QR подтверждён. Введите пароль 2FA.",
                                         "QR approved. Enter your 2FA password."))
             elif result.get("expired"):
-                self._set_status(self.t("Время QR истекло. Нажмите «Войти по QR» ещё раз.",
-                                        "QR expired. Click QR login again."))
+                self._qr_outcome(self.t("Подтверждение QR не получено вовремя. Нажмите «Войти по QR» ещё раз.",
+                                        "QR confirmation timed out. Click QR login again."))
             elif result.get("cancelled"):
-                self._set_status(self.t("QR-вход отменён", "QR login cancelled"))
+                self._qr_outcome(self.t("QR-вход отменён", "QR login cancelled"))
+            else:
+                self._qr_outcome(self.t("Вход не подтверждён. Попробуйте снова.", "Sign-in not confirmed. Try again."))
         elif op == "sign_in_code":
             if result.get("need_password"):
                 self.login_stage = 3
